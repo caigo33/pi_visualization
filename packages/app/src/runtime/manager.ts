@@ -2,7 +2,7 @@ import {fork,type ChildProcess} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {ApiError,assert,errorMessage} from '../server/errors.js';
-import type {RuntimeSnapshot,RuntimeSummary,HostEvent,OpenSessionInput} from '@pi-webui/sdk/protocol';
+import type {RuntimeSnapshot,RuntimeSummary,RuntimeDelta,HostEvent,OpenSessionInput} from '@pi-webui/sdk/protocol';
 import {Catalog} from '../catalog/index.js';
 
 function workerArgs(){
@@ -21,6 +21,7 @@ function workerArgs(){
 export class Runtime extends EventEmitter {
   readonly id=randomUUID();readonly streamId=randomUUID();seq=0;
   snapshot:RuntimeSnapshot;
+  private history:{event:HostEvent;bytes:number}[]=[];private historyBytes=0;
   child:ChildProcess;private pending=new Map<string,{resolve:(v:unknown)=>void;reject:(e:Error)=>void;timer:ReturnType<typeof setTimeout>}>();private ended=false;
   constructor(readonly catalog:Catalog,cwd:string,sessionFile:string|undefined,sessionDir:string,trust:boolean|undefined,extensions:string[],userResourceDirs:string[],selection:Pick<OpenSessionInput,'model'|'thinking'>={}){
     super();this.setMaxListeners(100);
@@ -31,6 +32,24 @@ export class Runtime extends EventEmitter {
     this.child.on('message',(message:{requestId?:string;result?:unknown;error?:string;event?:HostEvent['type'];data?:unknown})=>{
       if(message.requestId){const entry=this.pending.get(message.requestId);if(!entry)return;clearTimeout(entry.timer);this.pending.delete(message.requestId);message.error?entry.reject(new ApiError(message.error.split(':')[0].includes('_')?message.error.split(':')[0]:'RUNTIME_ERROR',message.error)):entry.resolve(message.result);return;}
       if(message.event==='snapshot'){const patch=message.data as Partial<RuntimeSnapshot>;if(patch.sessionRef)patch.sessionRef=catalog.reference(patch.sessionRef);this.snapshot={...this.snapshot,...patch};this.publish('snapshot',this.snapshot);}
+      else if(message.event==='delta'){
+        const delta=message.data as RuntimeDelta;
+        const patch=delta.patch??{};
+        if(patch.sessionRef)patch.sessionRef=catalog.reference(patch.sessionRef);
+        this.snapshot={...this.snapshot,...patch};
+        if(delta.messagesFrom!==undefined&&delta.messagesReplace){
+          const messages=this.snapshot.messages.slice(0,delta.messagesFrom);
+          messages.push(...delta.messagesReplace);
+          this.snapshot.messages=messages;
+        }
+        if(delta.treeFrom!==undefined&&delta.treeAppend){
+          const tree=this.snapshot.tree.slice(0,delta.treeFrom);
+          tree.push(...delta.treeAppend);
+          this.snapshot.tree=tree;
+        }
+        if(delta.leafId!==undefined)this.snapshot.leafId=delta.leafId;
+        this.publish('delta',delta);
+      }
       else if(message.event==='state'){const patch=message.data as Partial<RuntimeSnapshot>;if(patch.sessionRef)patch.sessionRef=catalog.reference(patch.sessionRef);this.snapshot={...this.snapshot,...patch};this.publish('state',patch);}
       else if(message.event==='interaction'){const item=message.data as RuntimeSnapshot['interactions'][number];this.snapshot.interactions=[...this.snapshot.interactions.filter(i=>i.id!==item.id),item];this.publish('interaction',item);}
       else if(message.event==='interaction_resolved'){const{id}=message.data as{id:string};this.snapshot.interactions=this.snapshot.interactions.filter(i=>i.id!==id);this.publish('interaction_resolved',{id});}
@@ -52,8 +71,39 @@ export class Runtime extends EventEmitter {
     this.child.on('exit',(code)=>{this.ended=true;for(const entry of this.pending.values()){clearTimeout(entry.timer);entry.reject(new ApiError('RUNTIME_EXITED','Runtime stopped ('+code+').',500));}this.pending.clear();if(this.snapshot.status!=='error')this.snapshot.status='error';this.snapshot.streaming=false;this.publish('closed',{message:'Runtime stopped. History remains available.'});});
     void this.call('init',{id:this.id,cwd,sessionFile,sessionDir,agentDir:catalog.agentDir,trust,extensions,userResourceDirs,...selection},120000).catch(e=>{this.snapshot.status='error';this.snapshot.error=errorMessage(e);this.publish('snapshot',this.snapshot);});
   }
-  publish(type:HostEvent['type'],data:unknown){const event:HostEvent={streamId:this.streamId,seq:++this.seq,runtimeId:this.id,type,data};this.snapshot.seq=this.seq;if(type==='snapshot')event.data={...this.snapshot};this.emit('event',event);return event;}
+  publish(type:HostEvent['type'],data:unknown){
+    const event:HostEvent={streamId:this.streamId,seq:++this.seq,runtimeId:this.id,type,data};
+    this.snapshot.seq=this.seq;
+    if(type==='snapshot'){
+      event.data={...this.snapshot};
+      this.history=[];this.historyBytes=0;
+    }else{
+      const bytes=JSON.stringify(event).length;
+      if(bytes>2*1024*1024){this.history=[];this.historyBytes=0;}
+      else{
+        this.history.push({event,bytes});this.historyBytes+=bytes;
+        while(this.history.length>400||this.historyBytes>8*1024*1024){const dropped=this.history.shift();if(dropped)this.historyBytes-=dropped.bytes;}
+      }
+    }
+    this.emit('event',event);return event;
+  }
   initial():HostEvent{return{streamId:this.streamId,seq:this.seq,type:'snapshot',runtimeId:this.id,data:{...this.snapshot}};}
+  resume(cursor?:string):HostEvent[]{
+    if(cursor){
+      const sep=cursor.indexOf(':');
+      if(sep>0){
+        const stream=cursor.slice(0,sep);
+        const lastSeq=Number(cursor.slice(sep+1));
+        if(stream===this.streamId&&Number.isInteger(lastSeq)&&lastSeq>=0){
+          if(lastSeq===this.seq)return[{streamId:this.streamId,seq:this.seq,type:'state',runtimeId:this.id,data:{seq:this.seq}}];
+          if(lastSeq<this.seq&&this.history.length>0&&lastSeq>=this.history[0].event.seq-1){
+            return this.history.filter(item=>item.event.seq>lastSeq).map(item=>item.event);
+          }
+        }
+      }
+    }
+    return[this.initial()];
+  }
   call(action:string,args:Record<string,unknown>={},timeout=30000):Promise<unknown>{
     if(this.ended)return Promise.reject(new ApiError('RUNTIME_EXITED','Release and reopen this runtime.',409));
     const requestId=randomUUID();return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.pending.delete(requestId);reject(new ApiError('RUNTIME_TIMEOUT','Operation timed out; inspect its state before retrying.',504));},timeout);this.pending.set(requestId,{resolve,reject,timer});this.child.send({requestId,action,args},error=>{if(error){clearTimeout(timer);this.pending.delete(requestId);reject(error);}});});

@@ -51,8 +51,11 @@ export async function startServer(options:StartServerOptions={}){
   const runtimes=new RuntimeManager(catalog,resolvedExtensions,resources.userDirs);
   const publicDir=resolve(options.publicDir??fileURLToPath(new URL('../public/',import.meta.url)));
   const journals=new Map<string,{signature:string;promise:Promise<Receipt>}>();
-  const ws=new WebSocketServer({noServer:true,maxPayload:1024*1024});
+  const ws=new WebSocketServer({noServer:true,maxPayload:1024*1024,perMessageDeflate:{threshold:1024}});
   const wsDevices=new Map<WebSocket,string>();
+  const wsAlive=new WeakMap<WebSocket,boolean>();
+  const wsHeartbeat=setInterval(()=>{for(const client of ws.clients){if(wsAlive.get(client)===false){client.terminate();continue;}wsAlive.set(client,false);try{client.ping();}catch{}}},25000);
+  wsHeartbeat.unref();
   function originAllowed(req:IncomingMessage){if(!req.headers.origin)return true;return req.headers.origin===(options.tls?'https:':'http:')+'//'+req.headers.host||liveAllowedOrigins.has(req.headers.origin);}
   function json(res:ServerResponse,status:number,value:unknown){res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(value));}
   async function body(req:IncomingMessage){let size=0;const buffers:Buffer[]=[];for await(const chunk of req){size+=chunk.length;assert(size<=16*1024*1024,'BODY_TOO_LARGE','Request exceeds 16 MB.',413);buffers.push(chunk);}try{return JSON.parse(Buffer.concat(buffers).toString('utf8')||'{}') as Record<string,unknown>;}catch{throw new ApiError('INVALID_JSON','Request body must be valid JSON.');}}
@@ -250,11 +253,13 @@ export async function startServer(options:StartServerOptions={}){
   }
   const server=options.tls?createHttpsServer({cert:readFileSync(options.tls.cert),key:readFileSync(options.tls.key)},(req,res)=>{void handler(req,res);}):createHttpServer((req,res)=>{void handler(req,res);});
   server.on('upgrade',(req,socket,head)=>{
-    try{assert(originAllowed(req),'ORIGIN_DENIED','Origin denied',403);const url=new URL(req.url??'/','http://localhost');assert(url.pathname==='/api/v1/events','NOT_FOUND','Not found',404);const device=auth.consume(url.searchParams.get('ticket')??'');const runtime=runtimes.get(url.searchParams.get('runtimeId')??'');auth.require(device,'read');
+    try{assert(originAllowed(req),'ORIGIN_DENIED','Origin denied',403);const url=new URL(req.url??'/','http://localhost');assert(url.pathname==='/api/v1/events','NOT_FOUND','Not found',404);const device=auth.consume(url.searchParams.get('ticket')??'');const runtime=runtimes.get(url.searchParams.get('runtimeId')??'');auth.require(device,'read');const cursor=url.searchParams.get('cursor')??undefined;
       ws.handleUpgrade(req,socket,head,client=>{
-        wsDevices.set(client,device.id);
-        const deliver=(event:HostEvent)=>{if(!auth.exists(device.id)){client.close(4001,'Device revoked');return;}if(client.bufferedAmount>4*1024*1024){client.close(1013,'Resync required');return;}if(client.readyState===WebSocket.OPEN)client.send(JSON.stringify(event));};
-        runtime.on('event',deliver);deliver(runtime.initial());
+        wsDevices.set(client,device.id);wsAlive.set(client,true);
+        client.on('pong',()=>wsAlive.set(client,true));
+        const deliver=(event:HostEvent)=>{if(!auth.exists(device.id)){client.close(4001,'Device revoked');return;}if(client.bufferedAmount>32*1024*1024){client.close(1013,'Resync required');return;}if(client.readyState===WebSocket.OPEN)client.send(JSON.stringify(event));};
+        runtime.on('event',deliver);
+        for(const event of runtime.resume(cursor))deliver(event);
         client.on('close',()=>{runtime.off('event',deliver);wsDevices.delete(client);});
       });
     }catch{socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');socket.destroy();}
@@ -262,5 +267,5 @@ export async function startServer(options:StartServerOptions={}){
   await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(options.port??4317,host,()=>{server.off('error',reject);resolve();});});
   const address=server.address();assert(address&&typeof address==='object','LISTEN_FAILED','Could not determine listening address.',500);
   const url=(options.tls?'https:':'http:')+'//'+(host.includes(':')?'['+host+']':host)+':'+address.port;
-  return{url,port:address.port,auth,catalog,resources,runtimes,server,async close(){await runtimes.close();for(const client of ws.clients)client.terminate();ws.close();server.closeIdleConnections();await new Promise<void>(resolve=>{server.close(()=>resolve());setTimeout(()=>{server.closeAllConnections();resolve();},2000).unref();});}};
+  return{url,port:address.port,auth,catalog,resources,runtimes,server,async close(){clearInterval(wsHeartbeat);await runtimes.close();for(const client of ws.clients)client.terminate();ws.close();server.closeIdleConnections();await new Promise<void>(resolve=>{server.close(()=>resolve());setTimeout(()=>{server.closeAllConnections();resolve();},2000).unref();});}};
 }

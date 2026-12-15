@@ -112,7 +112,7 @@ export class Configuration {
     });
     const configured = new Set(providers.filter(p => p.configured).map(p => p.id));
     return {
-      models: runtime.getModels().map(model => ({id: model.id, provider: model.provider, name: model.name, qualifiedId: model.provider + '/' + model.id, contextWindow: model.contextWindow, reasoning: model.reasoning, available: configured.has(model.provider), thinkingLevels: levels.filter(level => level !== 'xhigh' && level !== 'max' || model.thinkingLevelMap?.[level as 'xhigh' | 'max'] != null)})),
+      models: runtime.getModels().map(model => ({id: model.id, provider: model.provider, name: model.name, qualifiedId: model.provider + '/' + model.id, contextWindow: model.contextWindow, reasoning: model.reasoning, available: configured.has(model.provider), thinkingLevels: levels.filter(level => (level === 'xhigh' || level === 'max') ? model.thinkingLevelMap?.[level] != null : model.thinkingLevelMap?.[level as keyof typeof model.thinkingLevelMap] !== null)})),
       providers,
       defaultModel: settings.getDefaultProvider() && settings.getDefaultModel() ? settings.getDefaultProvider() + '/' + settings.getDefaultModel() : '',
       thinking: settings.getDefaultThinkingLevel() ?? 'medium',

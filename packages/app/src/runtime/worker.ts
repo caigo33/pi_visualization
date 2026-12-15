@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createAgentSessionServices,createAgentSessionFromServices,createAgentSessionRuntime,SessionManager,SettingsManager,ProjectTrustStore,createCodemodeExtension,createToolSearchExtension,createMcpExtension,initTheme,Theme} from '@earendil-works/pi-coding-agent';
 import type {AgentSession,AgentSessionRuntime,ExtensionUIContext,ExtensionUIDialogOptions,CreateAgentSessionRuntimeFactory,CacheWarmingMode} from '@earendil-works/pi-coding-agent';
-import type {RuntimeSnapshot,Interaction,PluginPanel,TranscriptMessage,AuthProvider,ModelInfo} from '@pi-webui/sdk/protocol';
+import type {RuntimeSnapshot,RuntimeDelta,Interaction,PluginPanel,TranscriptMessage,AuthProvider,ModelInfo} from '@pi-webui/sdk/protocol';
 import {treeEntries,transcript} from '../catalog/index.js';
 import {errorMessage} from '../server/errors.js';
 import {extraUserSkills} from '../resources/index.js';
@@ -59,6 +59,13 @@ function clearWidgets(){
   try{customFooter?.dispose?.();}catch{}customFooter=undefined;
 }
 let partialMessage:TranscriptMessage|undefined;let cachedModels:ModelInfo[]=[];
+let hasPublishedFull=false;
+let sentMessageJsons:string[]=[];
+let sentTreeJsons:string[]=[];
+let sentStaticMeta={models:'',tools:'',commands:'',extensions:'',resources:'',diagnostics:'',panels:'',interactions:''};
+let lastMessageUpdateAt=0;
+let pendingUpdateTimer:ReturnType<typeof setTimeout>|undefined;
+let pendingUpdateEvent:unknown;
 type InteractionEntry={interaction:Interaction;resolve:(value:unknown)=>void;timer?:ReturnType<typeof setTimeout>;onKey?:(key:string)=>void;hidden?:boolean};
 const interactions=new Map<string,InteractionEntry>();
 const THINKING_LEVELS=['off','minimal','low','medium','high','xhigh','max'] as const;
@@ -88,7 +95,7 @@ function refreshModels(){
   cachedModels=services.modelRuntime.getModels().map(m=>({
     id:m.id,provider:m.provider,name:m.name,qualifiedId:m.provider+'/'+m.id,
     contextWindow:m.contextWindow,reasoning:m.reasoning,available:available.has(m.provider+'/'+m.id),
-    thinkingLevels:THINKING_LEVELS.filter(level=>level!=='xhigh'&&level!=='max'||m.thinkingLevelMap?.[level as 'xhigh'|'max']!=null),
+    thinkingLevels:THINKING_LEVELS.filter(level=>(level==='xhigh'||level==='max')?m.thinkingLevelMap?.[level]!==undefined&&m.thinkingLevelMap?.[level]!==null:m.thinkingLevelMap?.[level]!==null),
   }));
 }
 const send=(message:unknown)=>{if(process.connected)process.send?.(message);};
@@ -155,7 +162,7 @@ function lightState():Partial<RuntimeSnapshot>{
     cacheWarming:session.settingsManager.getCacheWarmingMode(),error,sessionRef:session.sessionFile,
   };
 }
-function snapshot():Partial<RuntimeSnapshot>{
+function buildSnapshotData():Partial<RuntimeSnapshot>{
   if(!runtime)return{id:runtimeId,status:error?'error':'starting',error,interactions:[...interactions.values()].filter(i=>!i.hidden).map(i=>i.interaction)};
   const session=runtime.session;const services=runtime.services;
   const loaded=services.resourceLoader.getExtensions();
@@ -185,12 +192,105 @@ function snapshot():Partial<RuntimeSnapshot>{
     tree:treeEntries(session.sessionManager.getEntries()),leafId:session.sessionManager.getLeafId(),
   };
 }
-function publish(){if(closed)return;clearTimeout(refresh);pendingFull=false;checkpoint();emit('snapshot',snapshot());}
+function snapshot():Partial<RuntimeSnapshot>{
+  return buildSnapshotData();
+}
+function recordFullBaseline(full:Partial<RuntimeSnapshot>){
+  hasPublishedFull=true;
+  sentMessageJsons=(full.messages??[]).map(m=>JSON.stringify(m));
+  sentTreeJsons=(full.tree??[]).map(t=>JSON.stringify(t));
+  sentStaticMeta={
+    models:JSON.stringify(full.models??[]),
+    tools:JSON.stringify(full.tools??[]),
+    commands:JSON.stringify(full.commands??[]),
+    extensions:JSON.stringify(full.extensions??[]),
+    resources:JSON.stringify(full.resources??null),
+    diagnostics:JSON.stringify(full.diagnostics??[]),
+    panels:JSON.stringify(full.panels??[]),
+    interactions:JSON.stringify(full.interactions??[]),
+  };
+}
+function publish(forceFull=true){
+  if(closed)return;
+  clearTimeout(refresh);pendingFull=false;checkpoint();
+  if(!runtime||!hasPublishedFull||forceFull){
+    const full=buildSnapshotData();
+    recordFullBaseline(full);
+    emit('snapshot',full);
+    return;
+  }
+  const session=runtime.session;const services=runtime.services;
+  const loaded=services.resourceLoader.getExtensions();
+  const loader=services.resourceLoader;
+  const branch=session.sessionManager.getBranch();
+  const messages=transcript(branch);
+  if(partialMessage&&!messages.some(m=>m.role===partialMessage!.role&&m.timestamp===partialMessage!.timestamp&&m.toolCallId===partialMessage!.toolCallId))messages.push(partialMessage);
+  const tree=treeEntries(session.sessionManager.getEntries());
+  const leafId=session.sessionManager.getLeafId();
+  if(messages.length<sentMessageJsons.length||tree.length<sentTreeJsons.length){
+    const full=buildSnapshotData();
+    recordFullBaseline(full);
+    emit('snapshot',full);
+    return;
+  }
+  const nextMessageJsons=messages.map(m=>JSON.stringify(m));
+  let msgDiff=sentMessageJsons.length;
+  for(let i=0;i<sentMessageJsons.length;i++){if(nextMessageJsons[i]!==sentMessageJsons[i]){msgDiff=i;break;}}
+  const nextTreeJsons=tree.map(t=>JSON.stringify(t));
+  let treeDiff=sentTreeJsons.length;
+  for(let i=0;i<sentTreeJsons.length;i++){if(nextTreeJsons[i]!==sentTreeJsons[i]){treeDiff=i;break;}}
+  const patch:Partial<RuntimeSnapshot>={...lightState()};
+  const resources={skills:loader.getSkills().skills.map(s=>({name:s.name,path:s.filePath})),instructions:[...new Set([...loader.getAgentsFiles().agentsFiles.map(f=>f.path),...loader.getAppendSystemPromptSources().map(f=>f.path),...[loader.getSystemPromptSource()?.path].filter((p):p is string=>Boolean(p))])]};
+  const commands=[
+    ...session.extensionRunner.getRegisteredCommands().map(c=>({name:c.invocationName,description:c.description??'',source:'extension' as const})),
+    ...session.promptTemplates.map(p=>({name:p.name,description:p.description??'',source:'prompt' as const})),
+  ];
+  const tools=session.getAllTools().map(t=>({name:t.name,description:t.description??''}));
+  const extensions=loaded.extensions.map(e=>({
+    path:e.path,
+    tools:[...e.tools.keys()],
+    commands:[...e.commands.keys()],
+    toolDetails:[...e.tools.values()].map(t=>({name:t.definition.name,label:t.definition.label,description:t.definition.description})),
+    commandDetails:[...e.commands.entries()].map(([name,c])=>({name,description:c.description})),
+    shortcuts:[...e.shortcuts.keys()],
+    flags:[...e.flags.keys()],
+  }));
+  const diags=[...new Set([...diagnostics,...services.diagnostics.map(d=>d.message),...(runtime.modelFallbackMessage?[runtime.modelFallbackMessage]:[]),...loaded.errors.map(e=>e.path+': '+e.error),...(loaded.warnings??[]).map(w=>w.warning),...loader.getSkills().diagnostics.map(d=>d.message)])];
+  const nextPanels=panels();
+  const nextInteractions=[...interactions.values()].filter(i=>!i.hidden).map(i=>i.interaction);
+  const checkMeta=<K extends keyof typeof sentStaticMeta>(key:K,val:unknown,assign:()=>void)=>{const s=JSON.stringify(val);if(s!==sentStaticMeta[key]){sentStaticMeta[key]=s;assign();}};
+  checkMeta('models',cachedModels,()=>{patch.models=cachedModels;});
+  checkMeta('tools',tools,()=>{patch.tools=tools;});
+  checkMeta('commands',commands,()=>{patch.commands=commands;});
+  checkMeta('extensions',extensions,()=>{patch.extensions=extensions;});
+  checkMeta('resources',resources,()=>{patch.resources=resources;});
+  checkMeta('diagnostics',diags,()=>{patch.diagnostics=diags;});
+  checkMeta('panels',nextPanels,()=>{patch.panels=nextPanels;});
+  checkMeta('interactions',nextInteractions,()=>{patch.interactions=nextInteractions;});
+  sentMessageJsons=nextMessageJsons;
+  sentTreeJsons=nextTreeJsons;
+  const delta:RuntimeDelta={
+    patch,
+    ...(msgDiff<messages.length?{messagesFrom:msgDiff,messagesReplace:messages.slice(msgDiff)}:{}),
+    ...(treeDiff<tree.length?{treeFrom:treeDiff,treeAppend:tree.slice(treeDiff)}:{}),
+    leafId,
+  };
+  emit('delta',delta);
+}
+function publishDelta(){publish(false);}
 function publishState(){if(closed)return;checkpoint();emit('state',lightState());}
-function schedule(full=false){
-  if(full)pendingFull=true;
+let pendingDelta=false;
+function schedule(mode:boolean|'delta'=false){
+  if(mode===true)pendingFull=true;
+  else if(mode==='delta')pendingDelta=true;
   clearTimeout(refresh);
-  refresh=setTimeout(()=>{const needFull=pendingFull;pendingFull=false;if(needFull)publish();else publishState();},120);
+  refresh=setTimeout(()=>{
+    const needFull=pendingFull;const needDelta=pendingDelta;
+    pendingFull=false;pendingDelta=false;
+    if(needFull)publish(true);
+    else if(needDelta)publishDelta();
+    else publishState();
+  },120);
 }
 function ask(kind:Interaction['kind'],title:string,extra:Partial<Interaction>={},options?:ExtensionUIDialogOptions,onOpen?:(id:string,entry:InteractionEntry)=>void):Promise<unknown>{
   const id=randomUUID();const interaction:Interaction={id,runtimeId,kind,title,createdAt:Date.now(),...(options?.blockedKind?{blockedKind:options.blockedKind}:{}),...extra,...(options?.timeout?{expiresAt:Date.now()+options.timeout}:{})};
@@ -290,10 +390,30 @@ async function bind(session:AgentSession){
     if(event.type==='message_start'||event.type==='message_update')partialMessage=event.message as unknown as TranscriptMessage;
     if(event.type==='message_end'||event.type==='agent_settled')partialMessage=undefined;
     if(event.type==='message_end'&&event.message.role==='assistant'&&event.message.stopReason==='error'){error=event.message.errorMessage??'Model request failed';emit('error',{message:error});}
+    if(event.type==='message_update'){
+      const now=Date.now();
+      const rawSize=JSON.stringify(event.message??'').length;
+      if(rawSize>24576&&now-lastMessageUpdateAt<100){
+        pendingUpdateEvent=event;
+        if(!pendingUpdateTimer){
+          pendingUpdateTimer=setTimeout(()=>{
+            pendingUpdateTimer=undefined;
+            if(pendingUpdateEvent){lastMessageUpdateAt=Date.now();emit('pi',pendingUpdateEvent);pendingUpdateEvent=undefined;}
+          },100);
+        }
+        return;
+      }
+      clearTimeout(pendingUpdateTimer);pendingUpdateTimer=undefined;pendingUpdateEvent=undefined;
+      lastMessageUpdateAt=now;
+      emit('pi',event);
+      return;
+    }
+    clearTimeout(pendingUpdateTimer);pendingUpdateTimer=undefined;pendingUpdateEvent=undefined;
     emit('pi',event);
-    if(event.type==='agent_settled'){publish();return;}
-    if(event.type==='message_update')return;
-    schedule(event.type==='message_end'||event.type==='compaction_end'||event.type==='session_info_changed'||event.type==='entry_appended');
+    if(event.type==='agent_settled'){publishDelta();return;}
+    if(event.type==='compaction_end'){schedule(true);return;}
+    if(event.type==='message_end'||event.type==='session_info_changed'||event.type==='entry_appended'){schedule('delta');return;}
+    schedule(false);
   });
   await session.bindExtensions({mode:'rpc',uiContext:uiContext(),onError:e=>{diagnostics.push(e.error);schedule(false);},commandContextActions:{waitForIdle:()=>session.waitForIdle(),newSession:async options=>runtime!.newSession(options),switchSession:async(path,options)=>runtime!.switchSession(path,options),fork:async(id,options)=>runtime!.fork(id,options),navigateTree:async(id,options)=>session.navigateTree(id,options),reload:async()=>session.reload({beforeSessionStart:()=>{statuses={};clearWidgets();}})},shutdownHandler:()=>{emit('status',{notification:{message:'Extension requested runtime shutdown.',type:'warning'}});}});
 }
@@ -364,7 +484,7 @@ async function command(action:string,args:Record<string,unknown>){
   if(action==='exportHtml'){const outPath=join(tmpdir(),'pi-export-'+randomUUID()+'.html');await session.exportToHtml(outPath);return{path:outPath};}
   if(!streamingSafe.has(action)&&session.isStreaming)throw new Error('RUNTIME_BUSY: Stop the current task before changing its runtime.');
   let resultData:Record<string,unknown>|undefined;
-  let full=true;
+  let full:boolean|'delta'=true;
   if(action==='model'){
     const value=String(args.model);const split=value.indexOf('/');const model=models.getModel(value.slice(0,split),value.slice(split+1));if(!model)throw new Error('Model not found.');
     const previous=session.thinkingLevel;const explicit=session.settingsManager.getModelThinkingLevel(model.provider,model.id);
@@ -382,8 +502,8 @@ async function command(action:string,args:Record<string,unknown>){
   else if(action==='followUpMode'){session.setFollowUpMode(args.mode==='all'?'all':'one-at-a-time');full=false;}
   else if(action==='cacheWarming'){session.setCacheWarmingMode((args.mode==='streaming'||args.mode==='idle'?'idle'===args.mode?'idle':'streaming':'off') as CacheWarmingMode);full=false;}
   else if(action==='name'){session.setSessionName(String(args.name).trim());full=false;}
-  else if(action==='label'){session.sessionManager.appendLabelChange(String(args.entryId??''),typeof args.label==='string'&&args.label.trim()?args.label.trim():undefined);}
-  else if(action==='compact'){void session.compact(String(args.instructions??'')).then(()=>publish()).catch(e=>{error=errorMessage(e);emit('error',{message:error});publish();});full=false;}
+  else if(action==='label'){session.sessionManager.appendLabelChange(String(args.entryId??''),typeof args.label==='string'&&args.label.trim()?args.label.trim():undefined);full='delta';}
+  else if(action==='compact'){void session.compact(String(args.instructions??'')).then(()=>publish(true)).catch(e=>{error=errorMessage(e);emit('error',{message:error});publish(false);});full=false;}
   else if(action==='tree'){const result=await session.navigateTree(String(args.entryId),{summarize:args.summarize===true});if(result.cancelled)return{cancelled:true};if(result.editorText!==undefined)resultData={editorText:result.editorText};}
   else if(action==='fork'){await runtime.fork(String(args.entryId),{position:args.position==='at'?'at':'before'});refreshModels();}
   else if(action==='clone'){const leafId=session.sessionManager.getLeafId();if(!leafId)throw new Error('Cannot clone an empty session.');await runtime.fork(leafId,{position:'at'});refreshModels();}
@@ -405,11 +525,11 @@ async function command(action:string,args:Record<string,unknown>){
     void models.login(String(args.provider),'oauth',{prompt:async p=>{const labels=p.type==='select'?p.options.map(o=>o.label):undefined;const value=await ask(p.type==='select'?'select':'input',p.message,{options:labels,prefill:'placeholder' in p?String(p.placeholder??''):''},{signal:p.signal});if(value===undefined)throw new Error('Authentication cancelled');return p.type==='select'?p.options.find(o=>o.label===value)?.id??String(value):String(value);},notify:event=>{const e=event as unknown as Record<string,unknown>;if(typeof e.url==='string')emit('status',{oauthUrl:e.url});else if(typeof e.verificationUri==='string')emit('status',{oauthUrl:e.verificationUri,notification:{message:'Authorization code: '+String(e.userCode),type:'info'}});else emit('status',{notification:{message:String(e.message??'Authentication in progress'),type:'info'}});}}).then(()=>{refreshModels();publish();}).catch(e=>{emit('error',{message:errorMessage(e)});schedule(false);});
     full=false;
   } else throw new Error('Unknown runtime operation: '+action);
-  if(full)publish();else publishState();
+  if(full===true)publish(true);else if(full==='delta')publishDelta();else publishState();
   return resultData??{};
 }
 process.on('message',async(message:{requestId:string;action:string;args:Record<string,unknown>})=>{
   try{const result=message.action==='init'?await initialize(message.args as unknown as Parameters<typeof initialize>[0]):message.action==='shutdown'?await shutdown():await command(message.action,message.args);send({requestId:message.requestId,result});}catch(e){const messageText=errorMessage(e);send({requestId:message.requestId,error:messageText});if(!runtime||message.action==='init'){initializing=false;error=messageText;publish();}}
 });
-async function shutdown(){closed=true;clearInterval(poll);clearTimeout(refresh);clearWidgets();for(const entry of [...interactions.values()])entry.resolve(undefined);await runtime?.session.abort();await runtime?.dispose();unsubscribe?.();setTimeout(()=>process.disconnect?.(),10).unref();}
+async function shutdown(){closed=true;clearInterval(poll);clearTimeout(refresh);clearTimeout(pendingUpdateTimer);clearWidgets();for(const entry of [...interactions.values()])entry.resolve(undefined);await runtime?.session.abort();await runtime?.dispose();unsubscribe?.();setTimeout(()=>process.disconnect?.(),10).unref();}
 process.on('disconnect',()=>{void shutdown();});

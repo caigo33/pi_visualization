@@ -194,9 +194,26 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>{text}</ReactMarkdown>;
 });
 
+function ThinkingDisclosure({ text, streaming }: { text: string; streaming?: boolean }) {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  return (
+    <details className="thinking">
+      <summary>
+        <span className={`thinking-dot ${streaming ? 'is-live' : ''}`} />
+        <span>{streaming ? '正在思考…' : '思考过程'}</span>
+        <Icon name="down" size={12} />
+      </summary>
+      <div className="thinking-content">
+        <Markdown text={trimmed} />
+      </div>
+    </details>
+  );
+}
+
 function Block({ block }: { block: ContentBlock }) {
   if (block.type === 'text') return <Markdown text={block.text ?? ''} />;
-  if (block.type === 'thinking') return <details className="thinking"><summary><span className="thinking-dot" />思考过程</summary><div><Markdown text={block.thinking ?? ''} /></div></details>;
+  if (block.type === 'thinking') return <ThinkingDisclosure text={block.thinking ?? ''} />;
   if (block.type === 'image' && block.data) return <DataImageCard src={`data:${block.mimeType};base64,${block.data}`} mimeType={String(block.mimeType ?? 'image/png')} alt="会话图片" />;
   if (block.type === 'toolCall') return <details className="tool-call"><summary><Icon name="terminal" size={15} /><strong>{block.name}</strong><span>工具调用</span><Icon name="down" size={13} /></summary><pre>{JSON.stringify(block.arguments, null, 2)}</pre></details>;
   return <details className="tool-call"><summary>{block.type}</summary><pre>{JSON.stringify(block, null, 2)}</pre></details>;
@@ -305,20 +322,13 @@ const TaskUsageFooter = memo(function TaskUsageFooter({ task, canAct, regenerate
   const rate = task.wallMs > 0 && task.output > 0 ? task.output / (task.wallMs / 1000) : undefined;
   const modelRate = task.modelMs > 0 && task.output > 0 ? task.output / (task.modelMs / 1000) : undefined;
   const total = task.total || task.input + task.output + task.cacheRead + task.cacheWrite;
-  const parts: string[] = [];
-  if (total) parts.push(formatTokens(total) + ' tokens');
-  if (rate !== undefined) parts.push(rate.toFixed(1) + ' tok/s');
-  if (!parts.length && !onCopy) return null;
-  const title = [
-    `本次任务：模型调用 ${task.calls} 次 · 工具调用 ${task.toolCalls} 次`,
-    `输入 ${task.input} · 输出 ${task.output} · 缓存读 ${task.cacheRead} · 缓存写 ${task.cacheWrite} · 合计 ${task.total}`,
-    `任务耗时 ${(task.wallMs / 1000).toFixed(2)}s · 模型耗时 ${(task.modelMs / 1000).toFixed(2)}s`,
-    rate !== undefined ? `任务速率 ${rate.toFixed(1)} tok/s${modelRate !== undefined && Math.abs(modelRate - rate) > 0.1 ? ` · 模型速率 ${modelRate.toFixed(1)} tok/s` : ''}` : '',
-    task.cost ? `费用：$${task.cost.toFixed(4)}` : '',
-  ].filter(Boolean).join('\n');
+  const compactParts: string[] = [];
+  if (total) compactParts.push(formatTokens(total));
+  if (rate !== undefined) compactParts.push(`${rate.toFixed(1)} t/s`);
+  if (!compactParts.length && !onCopy) return null;
   const canRegenerate = Boolean(canAct && regenerateEntryId && onRegenerate);
   const canFork = Boolean(canAct && forkEntryId && onFork);
-  return <div className="message-usage" title={title}>
+  return <div className="message-usage">
     {(onCopy || canRegenerate || canFork) && <div className="message-usage-actions">
       {pending === 'regenerate' ? <span className="message-confirm">重新生成会创建新分支，原内容保留。<button type="button" onClick={() => { setPending(null); onRegenerate?.(regenerateEntryId!); }}>确认</button><button type="button" onClick={() => setPending(null)}>取消</button></span> : pending === 'fork' ? <span className="message-confirm">新分支会创建新的会话，当前会话保留。<button type="button" onClick={() => { setPending(null); onFork?.(forkEntryId!); }}>确认</button><button type="button" onClick={() => setPending(null)}>取消</button></span> : <>
         {onCopy && <button type="button" className={`message-action ${copied ? 'is-copied' : ''}`} title="复制 AI 回复内容" onClick={onCopy}><Icon name={copied ? 'check' : 'copy'} size={12} />{copied ? '已复制' : '复制'}</button>}
@@ -326,7 +336,17 @@ const TaskUsageFooter = memo(function TaskUsageFooter({ task, canAct, regenerate
         {canFork && <button type="button" className="message-action" title="从当前输出创建新的会话分支" onClick={() => setPending('fork')}>新分支</button>}
       </>}
     </div>}
-    {parts.length > 0 && <div className="message-usage-values"><span className="message-usage-label">本次任务</span>{parts.map((part, i) => <span key={i}>{part}</span>)}</div>}
+    {compactParts.length > 0 && <details className="usage-collapse">
+      <summary className="message-usage-values" title="点击展开本次任务用量与速率详情">
+        <span>{compactParts.join(' · ')}</span>
+        <Icon name="down" size={11} />
+      </summary>
+      <div className="usage-collapse-detail">
+        <span>调用 {task.calls} 次{task.toolCalls > 0 ? ` · 工具 ${task.toolCalls} 次` : ''}</span>
+        <span>↑{formatTokens(task.input)} ↓{formatTokens(task.output)}{task.cacheRead > 0 ? ` · R${formatTokens(task.cacheRead)}` : ''}{task.cacheWrite > 0 ? ` · W${formatTokens(task.cacheWrite)}` : ''}</span>
+        <span>耗时 {(task.wallMs / 1000).toFixed(1)}s{rate !== undefined ? ` · ${rate.toFixed(1)} tok/s` : ''}{modelRate !== undefined && rate !== undefined && Math.abs(modelRate - rate) > 0.2 ? ` (模型 ${modelRate.toFixed(1)})` : ''}{task.cost ? ` · $${task.cost.toFixed(4)}` : ''}</span>
+      </div>
+    </details>}
   </div>;
 });
 
@@ -348,40 +368,46 @@ function ToolResultDetails({ message }: { message: TranscriptMessage }) {
   const statusBadge = isUserBash
     ? (message.cancelled ? '已取消' : message.exitCode === 0 ? 'exit 0' : `exit ${message.exitCode ?? '?'}`)
     : (message.isError ? '执行失败' : '已完成');
+  const state = message.isError ? 'error' : 'done';
   return <div className={`tool-result ${message.isError ? 'tool-error' : ''} ${isUserBash ? 'user-bash-result' : ''}`}>
-    <details open={isUserBash}>
+    <details className={`tool-call-row ${message.isError ? 'is-error' : ''}`}>
       <summary>
-        <Icon name={isUserBash ? 'terminal' : message.isError ? 'warning' : 'check'} size={14} />
-        <strong>{isUserBash ? `! ${message.bashCommand}` : (message.toolName ?? '工具结果')}</strong>
+        <i className={`tool-status ${state}`} />
+        <strong>{isUserBash ? 'bash' : (message.toolName ?? '工具结果')}</strong>
+        <code title={isUserBash ? String(message.bashCommand) : undefined}>{isUserBash ? `! ${message.bashCommand}` : '执行输出'}</code>
         {message.excludeFromContext && <span className="bash-context-badge">未写入上下文</span>}
         <span>{statusBadge}</span>
-        <Icon name="down" size={13} />
+        <Icon name="down" size={12} />
       </summary>
-      <div className="tool-output">
-        {typeof message.content === 'string'
-          ? (looksLikeUnifiedDiff(message.content) ? <DiffViewer patch={message.content} compact /> : <pre>{message.content}</pre>)
-          : (message.content ?? []).map((block, i) => block.type === 'image' ? <Block key={i} block={block} /> : (block.text && looksLikeUnifiedDiff(block.text) ? <DiffViewer key={i} patch={block.text} compact /> : <pre key={i}>{block.text ?? JSON.stringify(block)}</pre>))}
-        {(message.truncated || message.fullOutputError || message.fullOutputPath) && <p className="muted bash-truncation-note">{message.fullOutputError ? `输出已截断（完整输出保存失败：${message.fullOutputError}）` : message.fullOutputPath ? `输出已截断，完整日志：${message.fullOutputPath}` : '输出已截断'}</p>}
+      <div className="tool-call-detail">
+        <div className="tool-output">
+          {typeof message.content === 'string'
+            ? (looksLikeUnifiedDiff(message.content) ? <DiffViewer patch={message.content} compact /> : <pre>{message.content}</pre>)
+            : (message.content ?? []).map((block, i) => block.type === 'image' ? <Block key={i} block={block} /> : (block.text && looksLikeUnifiedDiff(block.text) ? <DiffViewer key={i} patch={block.text} compact /> : <pre key={i}>{block.text ?? JSON.stringify(block)}</pre>))}
+          {(message.truncated || message.fullOutputError || message.fullOutputPath) && <p className="muted bash-truncation-note">{message.fullOutputError ? `输出已截断（完整输出保存失败：${message.fullOutputError}）` : message.fullOutputPath ? `输出已截断，完整日志：${message.fullOutputPath}` : '输出已截断'}</p>}
+        </div>
       </div>
     </details>
   </div>;
 }
-const ToolCallRows = memo(function ToolCallRows({ calls, streaming }: { calls: ToolCallItem[]; streaming?: boolean }) {
+const ToolCallRows = memo(function ToolCallRows({ calls, streaming, thinkingText }: { calls: ToolCallItem[]; streaming?: boolean; thinkingText?: string }) {
   return <div className="tool-call-list">
     {calls.map((call, i) => {
       const result = call.result;
       const state = result ? (result.isError ? 'error' : 'done') : streaming ? 'pending' : 'idle';
       const editPatch = extractToolEditPatch(String(call.block.name ?? ''), call.block.arguments);
       const editPath = call.block.arguments && typeof call.block.arguments === 'object' ? (call.block.arguments as Record<string, unknown>).path : undefined;
+      const preview = argumentsPreview(call.block.arguments);
       return <details className={`tool-call-row ${result?.isError ? 'is-error' : ''}`} key={String(call.block.id ?? i)}>
         <summary>
           <i className={`tool-status ${state}`} />
           <strong>{call.block.name}</strong>
-          <code title={argumentsPreview(call.block.arguments)}>{argumentsPreview(call.block.arguments)}</code>
+          <code title={preview}>{preview || '…'}</code>
           <span>{result ? (result.isError ? '失败' : '完成') : streaming ? '执行中' : '无结果'}</span>
           <Icon name="down" size={12} />
         </summary>
         <div className="tool-call-detail">
+          {i === 0 && thinkingText && <ThinkingDisclosure text={thinkingText} />}
           {editPatch ? <>
             <span className="tool-detail-label">变更预览</span>
             <DiffViewer patch={editPatch} title={typeof editPath === 'string' ? editPath : undefined} compact />
@@ -398,43 +424,103 @@ const ToolCallRows = memo(function ToolCallRows({ calls, streaming }: { calls: T
   </div>;
 });
 
-// One agent turn's intermediate loops (thinking + tool calls + results) fold
-// into a single area. The final assistant text stays outside the group.
+/**
+ * Innermost folding for a single assistant step in secondary view:
+ * 1) thinking + text -> thinking collapsed, text exposed
+ * 2) thinking + toolCall(s) -> only compact 1-line tool rows (thinking tucked in innermost detail)
+ * 3) thinking + text + toolCall(s) -> thinking collapsed, text exposed, compact tool rows
+ */
+const AssistantStep = memo(function AssistantStep({ loop, streaming, isLastStep }: { loop: AgentLoop; streaming?: boolean; isLastStep?: boolean }) {
+  const content = Array.isArray(loop.message.content)
+    ? loop.message.content
+    : (typeof loop.message.content === 'string' && loop.message.content ? [{ type: 'text', text: loop.message.content }] : []);
+  const thinkingText = content.filter(b => b.type === 'thinking').map(b => b.thinking ?? '').join('\n\n').trim();
+  const textBlocks = content.filter(b => b.type === 'text' && Boolean(b.text?.trim()));
+  const otherBlocks = content.filter(b => b.type !== 'thinking' && b.type !== 'text' && b.type !== 'toolCall');
+  const hasCalls = loop.calls.length > 0;
+  const hasText = textBlocks.length > 0;
+  const hasThinking = Boolean(thinkingText);
+  const onlyThinkingAndTools = hasThinking && !hasText && hasCalls;
+  const stepStreaming = Boolean(streaming && isLastStep);
+
+  return <div className="agent-step">
+    {!onlyThinkingAndTools && hasThinking && (
+      <ThinkingDisclosure text={thinkingText} streaming={stepStreaming && !hasText && !hasCalls} />
+    )}
+    {(hasText || otherBlocks.length > 0) && (
+      <div className="agent-step-output markdown">
+        {textBlocks.map((block, i) => <Markdown key={`t-${i}`} text={block.text ?? ''} />)}
+        {otherBlocks.map((block, i) => <Block key={`o-${i}`} block={block} />)}
+        {stepStreaming && !hasCalls && <span className="stream-cursor" />}
+      </div>
+    )}
+    {hasCalls && (
+      <ToolCallRows
+        calls={loop.calls}
+        streaming={streaming}
+        thinkingText={onlyThinkingAndTools ? thinkingText : undefined}
+      />
+    )}
+    {typeof loop.message.errorMessage === 'string' && <div className="form-error">{loop.message.errorMessage}</div>}
+    {loop.message.stopReason === 'aborted' && <p className="muted">已中止</p>}
+  </div>;
+});
+
+/**
+ * Secondary folding view: shown during active continuous execution AND when
+ * expanding a completed turn's outer Full Folding summary.
+ */
+const SecondaryExecutionView = memo(function SecondaryExecutionView({ loops, orphanResults, streaming }: { loops: AgentLoop[]; orphanResults: TranscriptMessage[]; streaming?: boolean }) {
+  return <div className="agent-secondary-flow">
+    {loops.map((loop, index) => (
+      <AssistantStep
+        key={String(loop.message.entryId ?? `${loop.message.timestamp}-${index}`)}
+        loop={loop}
+        streaming={streaming}
+        isLastStep={index === loops.length - 1}
+      />
+    ))}
+    {orphanResults.map((message, i) => <ToolResultDetails key={String(message.entryId ?? `orphan-${i}`)} message={message} />)}
+  </div>;
+});
+
+// Active execution renders directly in Secondary Folding (exposed prose, collapsed
+// thinking & 1-line tool rows). Completed turns wrap intermediate steps in Full Folding.
 const AgentLoops = memo(function AgentLoops({ messages, results, streaming }: { messages: TranscriptMessage[]; results: Map<string, TranscriptMessage>; streaming?: boolean }) {
   const loops: AgentLoop[] = messages.filter(message => message.role === 'assistant').map(message => ({ message, calls: callsOf(message, results) }));
   const calls = loops.flatMap(loop => loop.calls);
   const callIds = new Set(calls.map(call => call.block.id).filter(Boolean).map(String));
   const orphanResults = messages.filter(message => message.role === 'toolResult' && !(message.toolCallId && callIds.has(String(message.toolCallId))));
+
+  if (streaming) {
+    return <article className="message assistant-message agent-live-turn">
+      <div className="message-body">
+        <SecondaryExecutionView loops={loops} orphanResults={orphanResults} streaming />
+      </div>
+    </article>;
+  }
+
   const pending = [...calls].reverse().find(call => !call.result);
   const latest = latestOutput(messages);
-  const action = pending ? String(pending.block.name) : streaming ? 'think.' : 'done';
-  const actionClass = pending ? 'tool' : streaming ? 'thinking' : 'done';
-  const hint = pending ? (argumentsPreview(pending.block.arguments) || '执行中…') : latest ? latest.prefix + latest.text : '等待输出…';
+  const action = pending ? String(pending.block.name) : 'done';
+  const actionClass = pending ? 'tool' : 'done';
+  const hint = pending ? (argumentsPreview(pending.block.arguments) || '执行中…') : latest ? latest.prefix + latest.text : '已完成';
   const hasError = !pending && calls.some(call => call.result?.isError);
-  const currentState = pending ? 'pending' : streaming ? 'pending' : hasError ? 'error' : calls.length ? 'done' : 'idle';
+  const currentState = pending ? 'pending' : hasError ? 'error' : calls.length ? 'done' : 'idle';
   const ticker = useRef<HTMLDivElement>(null);
   useEffect(() => { const element = ticker.current; if (element) element.scrollLeft = element.scrollWidth; }, [hint]);
   return <details className="agent-loops">
     <summary>
-      <Icon name="branch" size={15} />
-      <strong>思考与工具调用</strong>
-      <span className="tool-call-count">{loops.length} 轮{calls.length > 0 ? ` · ${calls.length} 次` : ''}</span>
+      <Icon name="branch" size={14} />
+      <strong>执行过程</strong>
+      <span className="tool-call-count">{loops.length} 轮{calls.length > 0 ? ` · ${calls.length} 次工具` : ''}</span>
       <code className={`agent-action ${actionClass}`}>{action}</code>
       <div className="agent-ticker" ref={ticker} title={hint}><span>{hint}</span></div>
       <i className={`tool-status ${currentState}`} />
       <Icon name="down" size={13} />
     </summary>
     <div className="agent-loop-list">
-      {loops.map((loop, index) => {
-        const blocks = Array.isArray(loop.message.content) ? loop.message.content.filter(block => block.type !== 'toolCall') : [];
-        const names = [...new Set(loop.calls.map(call => String(call.block.name)))].join(' · ');
-        return <section className="agent-loop" key={String(loop.message.entryId ?? `${loop.message.timestamp}-${index}`)}>
-          <header><span className="agent-loop-index">第 {index + 1} 轮</span><span className="agent-loop-tools">{names || '思考'}</span></header>
-          {blocks.map((block, i) => <Block key={i} block={block} />)}
-          {loop.calls.length > 0 && <ToolCallRows calls={loop.calls} streaming={streaming} />}
-        </section>;
-      })}
-      {orphanResults.map((message, i) => <ToolResultDetails key={String(message.entryId ?? `orphan-${i}`)} message={message} />)}
+      <SecondaryExecutionView loops={loops} orphanResults={orphanResults} />
     </div>
   </details>;
 });
@@ -696,24 +782,40 @@ export default function Transcript({
     const flushTurn = () => {
       if (!turn.length) return;
       const turnActive = Boolean(activeMessage && turn.includes(activeMessage));
+      const isLiveTurn = Boolean(streaming && turnActive);
+      if (isLiveTurn) {
+        if (turn.some(message => message.role === 'assistant')) {
+          built.push({ kind: 'group', messages: [...turn], active: true });
+        } else {
+          for (const message of turn) built.push({ kind: 'message', message, active: false });
+        }
+        turn = [];
+        return;
+      }
       let finalIndex = -1;
       for (let i = turn.length - 1; i >= 0; i--) if (turn[i].role === 'assistant') { finalIndex = i; break; }
       let visible: TranscriptMessage | undefined;
-      let finalIsActive = false;
       let fold: TranscriptMessage[] = [...turn];
       if (finalIndex >= 0) {
         const final = turn[finalIndex];
         const hasCalls = Array.isArray(final.content) && final.content.some(block => block.type === 'toolCall');
         if (!hasCalls) {
-          const output = withoutThinking(final);
-          if (!output.empty || output.message.errorMessage || output.message.stopReason === 'aborted') visible = output.message;
-          fold = turn.map((message, index) => index === finalIndex ? thinkingOnly(message) : message).filter((message): message is TranscriptMessage => Boolean(message));
-          finalIsActive = final === activeMessage;
+          const intermediate = turn.slice(0, finalIndex);
+          const hasPriorSteps = intermediate.some(m => m.role === 'assistant' || m.role === 'toolResult');
+          if (hasPriorSteps) {
+            const output = withoutThinking(final);
+            if (!output.empty || output.message.errorMessage || output.message.stopReason === 'aborted') visible = output.message;
+            fold = turn.map((message, index) => index === finalIndex ? thinkingOnly(message) : message).filter((message): message is TranscriptMessage => Boolean(message));
+          } else {
+            // Single assistant message with no prior tool calls: keep thinking collapsed directly inside Message.
+            visible = final;
+            fold = [];
+          }
         }
       }
-      if (fold.length && fold.some(message => message.role === 'assistant')) built.push({ kind: 'group', messages: fold, active: turnActive });
+      if (fold.length && fold.some(message => message.role === 'assistant')) built.push({ kind: 'group', messages: fold, active: false });
       else for (const message of fold) built.push({ kind: 'message', message, active: false });
-      if (visible) built.push({ kind: 'message', message: visible, active: finalIsActive, task: taskUsage(turn), turnFiles: turnProducedFiles(turn), regenerateEntryId: lastUserEntryId, forkEntryId: visible.entryId ? String(visible.entryId) : undefined });
+      if (visible) built.push({ kind: 'message', message: visible, active: false, task: taskUsage(turn), turnFiles: turnProducedFiles(turn), regenerateEntryId: lastUserEntryId, forkEntryId: visible.entryId ? String(visible.entryId) : undefined });
       turn = [];
     };
     for (const message of shown) {

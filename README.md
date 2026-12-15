@@ -1,6 +1,6 @@
 # Pi WebUI
 
-基于官方 Pi 1.8.0 SDK（`@earendil-works/pi-coding-agent`）构建的独立、低开销现代化浏览器工作台。  
+基于官方 Pi 1.10.0 SDK（`@earendil-works/pi-coding-agent`）构建的独立、低开销现代化浏览器工作台。  
 Pi CLI 与 Pi WebUI 相互独立运行，完全共用主机原生的 `~/.pi/agent` 配置、模型、认证凭据、扩展插件、Prompt 模板、Skills、指令文档与 JSONL 会话历史。
 
 > **许可说明 / License**：本项目采用 **非商业源码许可协议（Non-Commercial License）**。个人学习、科研及非商业自部署与二次开发免费开放；禁止未经书面授权的商业销售、收费商业 SaaS 托管及商业化再分发。完整条款见 [LICENSE](LICENSE)。
@@ -9,7 +9,7 @@ Pi CLI 与 Pi WebUI 相互独立运行，完全共用主机原生的 `~/.pi/agen
 
 ## 核心特性
 
-### 1. 原生 Pi 1.8.0 能力完整适配
+### 1. 原生 Pi 1.10.0 能力完整适配
 - **配置与历史零入侵共用**：默认读取 `~/.pi/agent`（支持 `PI_CODING_AGENT_DIR` / `--agent-dir`、`--session-dir`、`--history-dir`）；历史对话自动按其记录的 `cwd` 恢复，打开历史会话即时直达底部并可无缝续接。
 - **低开销增量同步**：轻量 `state` 增量通道 + 流式 RAF 批处理与长列表 `content-visibility: auto` 优化；支持模型/思考等级（会话级与全局持久化）、单个工具实时开关（`setTools`）、`!` / `!!` 本地 Bash 执行、等待队列插话/清空放回。
 - **分支管理与会谈操控**：对齐 Pi CLI `/tree` 的分支树视图（当前分支优先、单链扁平防偏移、自动定位当前终点、关键词检索与筛选），支持消息编辑、重新生成、节点标记（`label`）、分叉（`fork`）、克隆、压缩与 HTML 导出。

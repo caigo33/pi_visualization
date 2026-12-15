@@ -1,5 +1,55 @@
 export * from './protocol.js';
-import type { HostInfo, Workspace, Directory, DirectoryMatchResult, SessionInfo, SessionPreview, RuntimeSnapshot, HostEvent, OpenSessionInput, SubmitInput, Receipt, Device, Scope, FilePage, FileContent, ResolvedFileInfo, WorkspaceDiff, AuthProvider, ResourceCatalog, ResourceDocument, ResourceVersion, ConfigurationInfo, ConfigurationSaveInput, ApiKeyInfo, AuthMethodsInfo, AuthSecurityInfo, TotpSetupInfo, HostNetworkConfig, HostNetworkStatus } from './protocol.js';
+import type { HostInfo, Workspace, Directory, DirectoryMatchResult, SessionInfo, SessionPreview, RuntimeSnapshot, RuntimeDelta, HostEvent, Interaction, PluginPanel, TranscriptMessage, OpenSessionInput, SubmitInput, Receipt, Device, Scope, FilePage, FileContent, ResolvedFileInfo, WorkspaceDiff, AuthProvider, ResourceCatalog, ResourceDocument, ResourceVersion, ConfigurationInfo, ConfigurationSaveInput, ApiKeyInfo, AuthMethodsInfo, AuthSecurityInfo, TotpSetupInfo, HostNetworkConfig, HostNetworkStatus } from './protocol.js';
+
+/** Apply a HostEvent onto an existing RuntimeSnapshot without dropping unpatched fields. */
+export function applyRuntimeEvent(snapshot: RuntimeSnapshot, event: HostEvent): RuntimeSnapshot {
+  if (event.type === 'snapshot') return event.data as RuntimeSnapshot;
+  if (event.type === 'state') {
+    const patch = event.data as Partial<RuntimeSnapshot>;
+    return { ...snapshot, ...patch, seq: event.seq };
+  }
+  if (event.type === 'delta') {
+    const delta = event.data as RuntimeDelta;
+    const next: RuntimeSnapshot = { ...snapshot, ...(delta.patch ?? {}), seq: event.seq };
+    if (delta.messagesFrom !== undefined && delta.messagesReplace) {
+      const messages = snapshot.messages.slice(0, delta.messagesFrom);
+      messages.push(...delta.messagesReplace);
+      next.messages = messages;
+    }
+    if (delta.treeFrom !== undefined && delta.treeAppend) {
+      const tree = snapshot.tree.slice(0, delta.treeFrom);
+      tree.push(...delta.treeAppend);
+      next.tree = tree;
+    }
+    if (delta.leafId !== undefined) next.leafId = delta.leafId;
+    return next;
+  }
+  if (event.type === 'interaction') {
+    const item = event.data as Interaction;
+    return { ...snapshot, interactions: [...snapshot.interactions.filter(i => i.id !== item.id), item] };
+  }
+  if (event.type === 'interaction_resolved') {
+    const { id } = event.data as { id: string };
+    return { ...snapshot, interactions: snapshot.interactions.filter(i => i.id !== id) };
+  }
+  if (event.type === 'plugins') {
+    return { ...snapshot, panels: event.data as PluginPanel[] };
+  }
+  if (event.type === 'pi') {
+    const data = event.data as { type?: string; message?: TranscriptMessage };
+    if (data.type === 'agent_start') return { ...snapshot, streaming: true, status: 'running' };
+    if (data.type === 'agent_settled') return { ...snapshot, streaming: false, status: 'idle' };
+    if (data.message && ['message_start', 'message_update', 'message_end'].includes(String(data.type))) {
+      const item = data.message;
+      const messages = [...snapshot.messages];
+      const index = messages.findIndex(m => m.role === item.role && m.timestamp === item.timestamp && m.toolCallId === item.toolCallId);
+      if (index < 0) messages.push(item);
+      else messages[index] = item;
+      return { ...snapshot, messages };
+    }
+  }
+  return snapshot;
+}
 
 export class WorkbenchError extends Error {
   constructor(public code: string, message: string, public details?: unknown) { super(message); this.name = 'WorkbenchError'; }
@@ -11,7 +61,16 @@ export class WorkbenchClient {
   readonly baseUrl: string;
   private token?: string;
   private fetcher: typeof fetch;
+  private snapshotCache = new Map<string, RuntimeSnapshot>();
   constructor(options: ClientOptions = {}) { this.baseUrl = (options.baseUrl ?? '').replace(/\/$/, ''); this.token = options.token; this.fetcher = options.fetch ?? globalThis.fetch.bind(globalThis); }
+  private rememberSnapshot(snapshot: RuntimeSnapshot) {
+    if (this.snapshotCache.size > 16 && !this.snapshotCache.has(snapshot.id)) {
+      const oldest = this.snapshotCache.keys().next().value;
+      if (oldest) this.snapshotCache.delete(oldest);
+    }
+    this.snapshotCache.set(snapshot.id, snapshot);
+    return snapshot;
+  }
   async request<T>(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
     const response = await this.fetcher(this.baseUrl + '/api/v1' + path, { method, credentials: 'include', headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(this.token ? { authorization: 'Bearer ' + this.token } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
     const data = await response.json();
@@ -39,9 +98,10 @@ export class WorkbenchClient {
     rename: (ref: string, name: string, modified?: string) => this.request<SessionInfo>('/sessions/' + encodeURIComponent(ref), {name, modified}),
     list: (workspaceId?: string, query = '') => this.request<SessionInfo[]>('/sessions?workspaceId=' + encodeURIComponent(workspaceId ?? '') + '&q=' + encodeURIComponent(query)),
     preview: (ref: string) => this.request<SessionPreview>('/sessions/' + encodeURIComponent(ref)),
-    open: (input: OpenSessionInput) => this.request<RuntimeSnapshot>('/runtimes', input),
-    snapshot: (id: string) => this.request<RuntimeSnapshot>('/runtimes/' + id),
-    release: (id: string) => this.request('/runtimes/' + id, undefined, 'DELETE'),
+    open: async (input: OpenSessionInput) => this.rememberSnapshot(await this.request<RuntimeSnapshot>('/runtimes', input)),
+    snapshot: async (id: string) => this.rememberSnapshot(await this.request<RuntimeSnapshot>('/runtimes/' + id)),
+    cached: (id: string) => this.snapshotCache.get(id),
+    release: async (id: string) => { const res = await this.request('/runtimes/' + id, undefined, 'DELETE'); this.snapshotCache.delete(id); return res; },
     exportHtmlUrl: (id: string) => this.baseUrl + '/api/v1/runtimes/' + encodeURIComponent(id) + '/export',
     newSession: (id: string) => this.sessions.command(id, 'newSession'),
     clone: (id: string) => this.sessions.command(id, 'clone'),
@@ -82,8 +142,8 @@ export class WorkbenchClient {
     setExtensionEnabled: (workspaceId: string, path: string, enabled: boolean) => this.request<ConfigurationInfo>('/configuration/extensions', {workspaceId, path, enabled}),
   };
   auth = { list: (id: string) => this.request<AuthProvider[]>('/runtimes/' + id + '/auth'), setKey: (id: string, provider: string, key: string) => this.sessions.command(id, 'apiKey', {provider, key}), login: (id: string, provider: string) => this.sessions.command(id, 'login', {provider}), logout: (id: string, provider: string) => this.sessions.command(id, 'logout', {provider}) };
-  subscribe(runtimeId: string, listener: (event: HostEvent) => void, onConnection?: (connected: boolean) => void) {
-    let stopped = false; let socket: WebSocket | undefined; let timer: ReturnType<typeof setTimeout>; let cursor = ''; let attempts = 0;
+  subscribe(runtimeId: string, listener: (event: HostEvent) => void, onConnection?: (connected: boolean) => void, initialCursor?: string) {
+    let stopped = false; let socket: WebSocket | undefined; let timer: ReturnType<typeof setTimeout>; let cursor = initialCursor ?? ''; let attempts = 0;
     const connect = async () => {
       try {
         const {ticket} = await this.request<{ticket: string}>('/events/ticket', {});
@@ -93,7 +153,15 @@ export class WorkbenchClient {
         const url = new URL(base + '/api/v1/events'); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'; url.searchParams.set('runtimeId', runtimeId); url.searchParams.set('ticket', ticket); if (cursor) url.searchParams.set('cursor', cursor);
         socket = new WebSocket(url);
         socket.onopen = () => { if(stopped){socket?.close();return;} attempts = 0; onConnection?.(true); };
-        socket.onmessage = (message) => { if(stopped)return; const event = JSON.parse(String(message.data)) as HostEvent; cursor = event.streamId + ':' + event.seq; listener(event); };
+        socket.onmessage = (message) => {
+          if(stopped)return;
+          const event = JSON.parse(String(message.data)) as HostEvent;
+          cursor = event.streamId + ':' + event.seq;
+          const cached = this.snapshotCache.get(runtimeId);
+          if (event.type === 'snapshot') this.rememberSnapshot(event.data as RuntimeSnapshot);
+          else if (cached) this.snapshotCache.set(runtimeId, applyRuntimeEvent(cached, event));
+          listener(event);
+        };
         socket.onclose = retry;
         socket.onerror = () => socket?.close();
       } catch { retry(); }

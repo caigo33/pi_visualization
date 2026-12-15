@@ -6,7 +6,7 @@ import {mkdir, readFile, writeFile, stat, symlink} from 'node:fs/promises';
 import {join, dirname} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {SessionManager} from '@earendil-works/pi-coding-agent';
-import {createWorkbenchClient} from '../packages/sdk/dist/index.js';
+import {applyRuntimeEvent, createWorkbenchClient} from '../packages/sdk/dist/index.js';
 import {fixture, ready, waitFor} from './helpers.mjs';
 
 test('native CLI history → UI streaming, tool approval, dialogs, reconnect → native history', {timeout: 120000}, async t => {
@@ -243,6 +243,7 @@ test('native Pi 1.8 console operations: bash, tool toggle, labels, queue, runtim
   const events = [];
   const stop = f.client.subscribe(runtime.id, e => events.push(e));
   t.after(() => stop());
+  await waitFor(() => events, e => e.some(x => x.type === 'snapshot'), 'initial snapshot');
 
   // Runtime policy toggles & lightweight 'state' delta events
   await f.client.sessions.command(runtime.id, 'autoCompact', {enabled: true});
@@ -455,4 +456,38 @@ test('file preview (svg source) and workspace git diff viewer endpoint', {timeou
   assert.equal(rangeRes.headers.get('content-type'), 'audio/mpeg');
   assert.equal(rangeRes.headers.get('content-range'), 'bytes 2-6/16');
   assert.equal(await rangeRes.text(), '23456');
+});
+
+test('delta sync, cursor resume and client snapshot cache avoid redundant full snapshots', {timeout: 60000}, async t => {
+  const f = await fixture(); t.after(() => f.close());
+  const runtime = await ready(f);
+  const events = [];
+  const cursor = `${runtime.streamId}:${runtime.seq}`;
+  const stop = f.client.subscribe(runtime.id, e => events.push(e), undefined, cursor);
+  t.after(() => stop());
+
+  // Initial connect with an up-to-date cursor receives a lightweight ack rather than a full snapshot.
+  await waitFor(() => events, list => list.length > 0, 'cursor ack');
+  assert.equal(events[0].type, 'state');
+
+  await f.client.execution.submit({runtimeId: runtime.id, text: 'First delta turn'});
+  await waitFor(() => f.client.sessions.snapshot(runtime.id), s => !s.streaming && s.messages.some(m => m.role === 'assistant'), 'first turn');
+  await waitFor(() => events, list => list.some(e => e.type === 'delta'), 'delta event emitted on turn completion');
+  assert.equal(events.filter(e => e.type === 'snapshot').length, 0, 'no redundant full snapshot pushed during normal turns');
+
+  const cached = f.client.sessions.cached(runtime.id);
+  assert.ok(cached && cached.messages.some(m => JSON.stringify(m.content).includes('First delta turn')));
+
+  // Reconnect from a slightly older cursor replays only missed events, not a full snapshot.
+  stop();
+  const midCursor = `${events[0].streamId}:${events[0].seq}`;
+  const resumed = [];
+  const stop2 = f.client.subscribe(runtime.id, e => resumed.push(e), undefined, midCursor);
+  t.after(() => stop2());
+  await waitFor(() => resumed, list => list.some(e => e.type === 'delta'), 'replayed missed delta');
+  assert.equal(resumed.filter(e => e.type === 'snapshot').length, 0, 'cursor resume replays deltas instead of full snapshot');
+
+  let reconstructed = runtime;
+  for (const ev of resumed) reconstructed = applyRuntimeEvent(reconstructed, ev);
+  assert.ok(reconstructed.messages.some(m => JSON.stringify(m.content).includes('First delta turn')));
 });
