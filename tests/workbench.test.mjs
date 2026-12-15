@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHmac} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
-import {mkdir, readFile, writeFile, stat, symlink} from 'node:fs/promises';
+import {get as httpGet} from 'node:http';
+import {mkdir, mkdtemp, readFile, rm, writeFile, stat, symlink} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {gunzipSync} from 'node:zlib';
 import {join, dirname} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {SessionManager} from '@earendil-works/pi-coding-agent';
@@ -490,4 +493,41 @@ test('delta sync, cursor resume and client snapshot cache avoid redundant full s
   let reconstructed = runtime;
   for (const ev of resumed) reconstructed = applyRuntimeEvent(reconstructed, ev);
   assert.ok(reconstructed.messages.some(m => JSON.stringify(m.content).includes('First delta turn')));
+});
+
+test('CLI password command and gzip HTTP responses work cleanly', {timeout: 30000}, async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pi-webui-pw-'));
+  t.after(() => rm(stateDir, {recursive: true, force: true}));
+  const cliPath = join(dirname(new URL(import.meta.url).pathname), '..', 'packages', 'app', 'dist', 'cli.js');
+
+  const outSet = execFileSync(process.execPath, [cliPath, 'password', 'secret-pass-123', '--state-dir', stateDir], {encoding: 'utf8'});
+  assert.match(outSet, /Login password saved/);
+
+  const saved = JSON.parse(await readFile(join(stateDir, 'devices.json'), 'utf8'));
+  assert.ok(saved.password?.hash, 'password hash persisted in devices.json');
+
+  const outClear = execFileSync(process.execPath, [cliPath, 'password', '--clear', '--state-dir', stateDir], {encoding: 'utf8'});
+  assert.match(outClear, /Login password cleared/);
+  const cleared = JSON.parse(await readFile(join(stateDir, 'devices.json'), 'utf8'));
+  assert.equal(cleared.password, undefined, 'password removed when --clear is passed');
+
+  // Verify gzip compression on large API JSON responses.
+  const f = await fixture(); t.after(() => f.close());
+  const { token } = await createWorkbenchClient({ baseUrl: f.host.url }).connect(f.host.auth.bootstrap, 'Gzip test');
+  await mkdir(join(f.cwd, 'many'), {recursive: true});
+  for (let i = 0; i < 60; i++) await writeFile(join(f.cwd, 'many', `file-${i}.txt`), `payload-${i}\n`);
+  const gzipResp = await new Promise((resolveReq, rejectReq) => {
+    const req = httpGet(`${f.host.url}/api/v1/files?workspaceId=${encodeURIComponent(f.workspace.id)}&path=many`, {
+      headers: { authorization: `Bearer ${token}`, 'accept-encoding': 'gzip' },
+    }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers, raw: Buffer.concat(chunks) }));
+    });
+    req.on('error', rejectReq);
+  });
+  assert.equal(gzipResp.status, 200);
+  assert.equal(gzipResp.headers['content-encoding'], 'gzip');
+  const body = JSON.parse(gunzipSync(gzipResp.raw).toString('utf8'));
+  assert.equal(body.entries.length, 60);
 });

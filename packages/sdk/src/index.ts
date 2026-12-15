@@ -143,8 +143,10 @@ export class WorkbenchClient {
   };
   auth = { list: (id: string) => this.request<AuthProvider[]>('/runtimes/' + id + '/auth'), setKey: (id: string, provider: string, key: string) => this.sessions.command(id, 'apiKey', {provider, key}), login: (id: string, provider: string) => this.sessions.command(id, 'login', {provider}), logout: (id: string, provider: string) => this.sessions.command(id, 'logout', {provider}) };
   subscribe(runtimeId: string, listener: (event: HostEvent) => void, onConnection?: (connected: boolean) => void, initialCursor?: string) {
-    let stopped = false; let socket: WebSocket | undefined; let timer: ReturnType<typeof setTimeout>; let cursor = initialCursor ?? ''; let attempts = 0;
+    let stopped = false; let socket: WebSocket | undefined; let timer: ReturnType<typeof setTimeout> | undefined; let cursor = initialCursor ?? ''; let attempts = 0; let connecting = false;
     const connect = async () => {
+      if (stopped || connecting) return;
+      connecting = true;
       try {
         const {ticket} = await this.request<{ticket: string}>('/events/ticket', {});
         if (stopped) return;
@@ -152,7 +154,7 @@ export class WorkbenchClient {
         if (!base) throw new WorkbenchError('BASE_URL_REQUIRED', 'Set baseUrl outside a browser');
         const url = new URL(base + '/api/v1/events'); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'; url.searchParams.set('runtimeId', runtimeId); url.searchParams.set('ticket', ticket); if (cursor) url.searchParams.set('cursor', cursor);
         socket = new WebSocket(url);
-        socket.onopen = () => { if(stopped){socket?.close();return;} attempts = 0; onConnection?.(true); };
+        socket.onopen = () => { connecting = false; if(stopped){socket?.close();return;} attempts = 0; onConnection?.(true); };
         socket.onmessage = (message) => {
           if(stopped)return;
           const event = JSON.parse(String(message.data)) as HostEvent;
@@ -165,8 +167,37 @@ export class WorkbenchClient {
         socket.onclose = retry;
         socket.onerror = () => socket?.close();
       } catch { retry(); }
+      finally { connecting = false; }
     };
-    const retry = () => { if(stopped)return; onConnection?.(false); timer = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 15000)); };
-    void connect(); return () => { stopped = true; clearTimeout(timer); socket?.close(); };
+    const retry = () => {
+      connecting = false;
+      if (stopped) return;
+      onConnection?.(false);
+      clearTimeout(timer);
+      timer = setTimeout(() => { void connect(); }, Math.min(800 * 2 ** attempts++, 12000));
+    };
+    const nudge = () => {
+      if (stopped) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+        clearTimeout(timer);
+        attempts = 0;
+        void connect();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', nudge);
+      document?.addEventListener('visibilitychange', nudge);
+    }
+    void connect();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', nudge);
+        document?.removeEventListener('visibilitychange', nudge);
+      }
+      socket?.close();
+    };
   }
 }

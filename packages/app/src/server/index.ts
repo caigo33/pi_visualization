@@ -2,6 +2,7 @@ import {createServer as createHttpServer,type IncomingMessage,type ServerRespons
 import {createServer as createHttpsServer} from 'node:https';
 import {readFileSync,existsSync,createReadStream,unlinkSync,statSync} from 'node:fs';
 import {realpath} from 'node:fs/promises';
+import {gzipSync} from 'node:zlib';
 import {homedir,hostname} from 'node:os';
 import {resolve,join,dirname,extname,basename,parse} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -50,6 +51,7 @@ export async function startServer(options:StartServerOptions={}){
   const configuration=new Configuration(catalog,resolvedExtensions);
   const runtimes=new RuntimeManager(catalog,resolvedExtensions,resources.userDirs);
   const publicDir=resolve(options.publicDir??fileURLToPath(new URL('../public/',import.meta.url)));
+  const assetCache=new Map<string,{mtimeMs:number;raw:Buffer;gzip?:Buffer}>();
   const journals=new Map<string,{signature:string;promise:Promise<Receipt>}>();
   const ws=new WebSocketServer({noServer:true,maxPayload:1024*1024,perMessageDeflate:{threshold:1024}});
   const wsDevices=new Map<WebSocket,string>();
@@ -57,10 +59,21 @@ export async function startServer(options:StartServerOptions={}){
   const wsHeartbeat=setInterval(()=>{for(const client of ws.clients){if(wsAlive.get(client)===false){client.terminate();continue;}wsAlive.set(client,false);try{client.ping();}catch{}}},25000);
   wsHeartbeat.unref();
   function originAllowed(req:IncomingMessage){if(!req.headers.origin)return true;return req.headers.origin===(options.tls?'https:':'http:')+'//'+req.headers.host||liveAllowedOrigins.has(req.headers.origin);}
-  function json(res:ServerResponse,status:number,value:unknown){res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(value));}
+  function json(res:ServerResponse,status:number,value:unknown){
+    const raw=JSON.stringify(value);
+    const wantsGzip=Boolean((res as ServerResponse & {__wantsGzip?:boolean}).__wantsGzip);
+    if(wantsGzip&&raw.length>=2048){
+      const gz=gzipSync(raw,{level:1});
+      res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','content-encoding':'gzip','vary':'Accept-Encoding','content-length':gz.length});
+      res.end(gz);return;
+    }
+    res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
+    res.end(raw);
+  }
   async function body(req:IncomingMessage){let size=0;const buffers:Buffer[]=[];for await(const chunk of req){size+=chunk.length;assert(size<=16*1024*1024,'BODY_TOO_LARGE','Request exceeds 16 MB.',413);buffers.push(chunk);}try{return JSON.parse(Buffer.concat(buffers).toString('utf8')||'{}') as Record<string,unknown>;}catch{throw new ApiError('INVALID_JSON','Request body must be valid JSON.');}}
   const string=(value:unknown,name:string)=>{assert(typeof value==='string'&&value.length<200000,'INVALID_ARGUMENT','Invalid '+name);return value;};
   async function handler(req:IncomingMessage,res:ServerResponse){
+    (res as ServerResponse & {__wantsGzip?:boolean}).__wantsGzip=/\bgzip\b/i.test(String(req.headers['accept-encoding']??''));
     res.setHeader('x-content-type-options','nosniff');res.setHeader('referrer-policy','no-referrer');res.setHeader('x-frame-options','DENY');
     try{
       const url=new URL(req.url??'/','http://localhost');const path=url.pathname;const method=req.method??'GET';
@@ -247,7 +260,29 @@ export async function startServer(options:StartServerOptions={}){
       let file=existsSync(requested)&&extname(requested)?requested:join(publicDir,'index.html');
       assert(existsSync(file),'UI_NOT_BUILT','Build the WebUI before starting the installed application.',503);
       const mime:Record<string,string>={'.html':'text/html; charset=utf-8','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.json':'application/json','.webmanifest':'application/manifest+json','.png':'image/png','.woff2':'font/woff2'};
-      res.writeHead(200,{'content-type':mime[extname(file)]??'application/octet-stream','cache-control':file.endsWith('index.html')||file.endsWith('sw.js')?'no-cache':'public, max-age=3600','content-security-policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; frame-ancestors 'none'"});
+      const ext=extname(file);
+      const isImmutable=file.includes('/assets/')||file.includes('\\assets\\');
+      const cacheControl=file.endsWith('index.html')||file.endsWith('sw.js')?'no-cache':isImmutable?'public, max-age=31536000, immutable':'public, max-age=3600';
+      const compressible=new Set(['.html','.js','.css','.svg','.json','.webmanifest']).has(ext);
+      const wantsGzip=/\bgzip\b/i.test(String(req.headers['accept-encoding']??''));
+      const headers:Record<string,string|number>={'content-type':mime[ext]??'application/octet-stream','cache-control':cacheControl,'content-security-policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; frame-ancestors 'none'"};
+      if(compressible&&method==='GET'){
+        const st=statSync(file);
+        let cached=assetCache.get(file);
+        if(!cached||cached.mtimeMs!==st.mtimeMs){
+          const raw=readFileSync(file);
+          cached={mtimeMs:st.mtimeMs,raw,gzip:raw.length>=1024?gzipSync(raw,{level:6}):undefined};
+          if(assetCache.size>32&&!assetCache.has(file))assetCache.delete(assetCache.keys().next().value!);
+          assetCache.set(file,cached);
+        }
+        if(wantsGzip&&cached.gzip){
+          headers['content-encoding']='gzip';headers['vary']='Accept-Encoding';headers['content-length']=cached.gzip.length;
+          res.writeHead(200,headers);res.end(cached.gzip);return;
+        }
+        headers['content-length']=cached.raw.length;
+        res.writeHead(200,headers);res.end(cached.raw);return;
+      }
+      res.writeHead(200,headers);
       if(method==='HEAD')res.end();else createReadStream(file).on('error',()=>res.destroy()).pipe(res);
     }catch(error){const e=error instanceof ApiError?error:new ApiError('INTERNAL_ERROR',errorMessage(error),500);if(!res.headersSent)json(res,e.status,{error:{code:e.code,message:e.message,details:e.details}});else res.destroy();}
   }

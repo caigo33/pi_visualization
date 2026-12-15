@@ -163,6 +163,42 @@ function ResolvedMediaCard({ file, compact = false }: { file: ResolvedFileInfo; 
   );
 }
 
+function CodeBlock({ children }: React.HTMLAttributes<HTMLPreElement>) {
+  const [copied, setCopied] = useState(false);
+  const preRef = useRef<HTMLPreElement>(null);
+  let lang = '代码';
+  if (children && typeof children === 'object' && 'props' in children) {
+    const cls = (children as { props?: { className?: string } }).props?.className ?? '';
+    const match = /language-([A-Za-z0-9_+-]+)/.exec(cls);
+    if (match) lang = match[1];
+  }
+  return (
+    <div className="code-block">
+      <div className="code-bar">
+        <span className="code-lang">{lang}</span>
+        <button
+          type="button"
+          className={copied ? 'is-copied' : undefined}
+          title="复制代码"
+          onClick={() => {
+            const text = preRef.current?.textContent;
+            if (!text) return;
+            void copyTextToClipboard(text).then(ok => {
+              if (!ok) return;
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1600);
+            });
+          }}
+        >
+          <Icon name={copied ? 'check' : 'copy'} size={12} />
+          {copied ? '已复制' : '复制'}
+        </button>
+      </div>
+      <pre ref={preRef} tabIndex={0}>{children}</pre>
+    </div>
+  );
+}
+
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const { resolved, onOpenFile } = useContext(MediaContext);
   const components = useMemo(() => ({
@@ -189,7 +225,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
       if (src && /^data:image\//i.test(src)) return <DataImageCard src={src} mimeType={src.slice(5, src.indexOf(';')) || 'image/png'} alt={alt || '图片'} />;
       return <img {...props} src={src} alt={alt} />;
     },
-    pre: ({ children }: React.HTMLAttributes<HTMLPreElement>) => <div className="code-block"><div className="code-bar"><span>代码</span><button title="复制代码" onClick={event => { const text = event.currentTarget.parentElement?.nextElementSibling?.textContent; if (text) void copyTextToClipboard(text); }}><Icon name="copy" size={13} />复制</button></div><pre>{children}</pre></div>,
+    pre: ({ children }: React.HTMLAttributes<HTMLPreElement>) => <CodeBlock>{children}</CodeBlock>,
   }), [resolved, onOpenFile]);
   return <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>{text}</ReactMarkdown>;
 });
@@ -637,6 +673,7 @@ export default function Transcript({
   const [limit, setLimit] = useState(DEFAULT_HISTORY_LIMIT);
   const [resolvedMap, setResolvedMap] = useState<Map<string, ResolvedFileInfo>>(() => new Map());
   const triedCacheRef = useRef<Set<string>>(new Set());
+  const scannedMessagesRef = useRef<WeakSet<TranscriptMessage>>(new WeakSet());
   const anchorRef = useRef<{ scrollHeight: number; scrollTop: number } | undefined>(undefined);
   const lastLoadRef = useRef(0);
 
@@ -647,6 +684,7 @@ export default function Transcript({
 
   useEffect(() => {
     triedCacheRef.current.clear();
+    scannedMessagesRef.current = new WeakSet();
     setResolvedMap(new Map());
   }, [workspaceId]);
 
@@ -714,8 +752,11 @@ export default function Transcript({
 
   useEffect(() => {
     if (!workspaceId || !resolveFiles) return;
+    if (streaming) return;
     const candidates: string[] = [];
     for (const msg of shown) {
+      if (scannedMessagesRef.current.has(msg)) continue;
+      scannedMessagesRef.current.add(msg);
       if (typeof msg.content === 'string') {
         candidates.push(...extractCandidatePathsFromText(msg.content));
       } else if (Array.isArray(msg.content)) {
@@ -747,7 +788,7 @@ export default function Transcript({
           return next;
         });
       }).catch(() => {});
-    }, streaming ? 250 : 40);
+    }, 40);
     return () => {
       active = false;
       clearTimeout(timer);
