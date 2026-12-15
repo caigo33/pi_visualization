@@ -39,6 +39,7 @@ export default function WorkbenchSidebar(props: Props) {
   const running = host.runtimes.filter(r => r.streaming || r.status === 'starting').length;
   const otherProjects = recent.filter(w => w.id !== workspace?.id).slice(0, 8);
   const navItems: {id: Surface; icon: string; label: string; count?: number}[] = [
+    {id: 'chat', icon: 'chat', label: '对话'},
     {id: 'projects', icon: 'folder', label: '项目'},
     {id: 'activity', icon: 'activity', label: '运行', count: running},
     ...(host.device.scopes.includes('admin') ? [{id: 'customize' as Surface, icon: 'grid', label: '自定义'}] : []),
@@ -51,16 +52,25 @@ export default function WorkbenchSidebar(props: Props) {
         <button
           type="button"
           className="shell-logo"
+          title={preferences.sidebarCollapsed ? '展开侧栏 (⌘B)' : '回到当前对话'}
+          aria-label={preferences.sidebarCollapsed ? '展开侧栏' : '回到当前对话'}
+          onClick={() => preferences.sidebarCollapsed ? props.onCollapse() : props.onNavigate('chat')}
+        >
+          <span>π</span>
+        </button>
+        <strong>Pi Workbench</strong>
+        <button type="button" className="icon-button shell-brand-action" onClick={props.onPalette} aria-label="快速搜索与命令面板" title="快速搜索与命令面板 (⌘K)">
+          <Icon name="search" size={15} />
+        </button>
+        <button
+          type="button"
+          className="icon-button sidebar-collapse-control"
           title={preferences.sidebarCollapsed ? '展开侧栏 (⌘B)' : '收起侧栏 (⌘B)'}
           aria-label={preferences.sidebarCollapsed ? '展开侧栏' : '收起侧栏'}
           aria-expanded={!preferences.sidebarCollapsed}
           onClick={props.onCollapse}
         >
-          <span>π</span>
-        </button>
-        <strong>Pi</strong>
-        <button type="button" className="icon-button shell-brand-action" onClick={props.onPalette} aria-label="搜索与跳转" title="快速搜索与跳转 (⌘K)">
-          <Icon name="search" size={15} />
+          <Icon name="sidebar" size={15} />
         </button>
         <button type="button" className="icon-button mobile-sidebar-close" aria-label="关闭导航" onClick={props.onClose}>
           <Icon name="close" size={16} />
@@ -68,7 +78,7 @@ export default function WorkbenchSidebar(props: Props) {
       </div>
 
       <div className="shell-actions-compact">
-        <button type="button" className="shell-new-chat" aria-label="新对话" title="新对话 (⌘N)" onClick={props.onNew} disabled={!props.canOperate}>
+        <button type="button" className="shell-new-chat" aria-label="新对话" title="在当前项目开始新对话 (⌘N)" onClick={props.onNew} disabled={!props.canOperate}>
           <Icon name="edit" size={15} />
           <span>新对话</span>
           <kbd>⌘N</kbd>
@@ -117,7 +127,7 @@ export default function WorkbenchSidebar(props: Props) {
             <div className="sidebar-project-popover" role="menu" aria-label="切换项目">
               {workspace && (
                 <div className="sidebar-project-current" title={workspace.cwd}>
-                  <small>当前项目</small>
+                  <small>当前工作目录</small>
                   <code>{workspace.cwd}</code>
                 </div>
               )}
@@ -150,8 +160,8 @@ export default function WorkbenchSidebar(props: Props) {
                   props.onBrowse();
                 }}
               >
-                <Icon name="folder" size={13} />
-                <span>浏览其他目录…</span>
+                <Icon name="plus" size={13} />
+                <span>打开主机其他目录…</span>
               </button>
             </div>
           )}

@@ -3,7 +3,19 @@ import type {WorkbenchClient} from '@pi-webui/sdk';
 import {defaultPreferences, preferencesFrom, restoreDrafts, serializeDrafts, updateDraft, type Draft, type Drafts, type Preferences} from './workbench-state';
 
 export function usePreferences(client: WorkbenchClient, hostId: string | undefined, onError: (error: unknown) => void) {
-  const [preferences, setPreferences] = useState(defaultPreferences);
+  const [preferences, setPreferences] = useState<Preferences>(() => {
+    try {
+      const theme = localStorage.getItem('pi_webui_ui_theme') as Preferences['theme'] | null;
+      const density = localStorage.getItem('pi_webui_ui_density') as Preferences['density'] | null;
+      const fontSize = localStorage.getItem('pi_webui_ui_font') as Preferences['fontSize'] | null;
+      return {
+        ...defaultPreferences,
+        ...(theme && ['light', 'dark', 'system'].includes(theme) ? {theme} : {}),
+        ...(density && ['comfortable', 'compact'].includes(density) ? {density} : {}),
+        ...(fontSize && ['default', 'large'].includes(fontSize) ? {fontSize} : {}),
+      };
+    } catch { return defaultPreferences; }
+  });
   const current = useRef(preferences); const fail = useRef(onError); fail.current = onError;
   const revision = useRef(0);
   useEffect(() => {let active = true; const version = revision.current; if (hostId) void client.host.preferences().then(result => {if (active && version === revision.current) {const next = preferencesFrom(result.settings); current.current = next; setPreferences(next);}}).catch(e => fail.current(e)); return () => {active = false;};}, [client, hostId]);
@@ -14,8 +26,20 @@ export function usePreferences(client: WorkbenchClient, hostId: string | undefin
   }, [client]);
   useEffect(() => {
     const media = matchMedia('(prefers-color-scheme: dark)');
-    const apply = () => {document.documentElement.dataset.theme = preferences.theme === 'system' ? media.matches ? 'dark' : 'light' : preferences.theme;};
-    apply(); document.documentElement.dataset.density = preferences.density; document.documentElement.dataset.fontSize = preferences.fontSize;
+    const apply = () => {
+      const resolved = preferences.theme === 'system' ? (media.matches ? 'dark' : 'light') : preferences.theme;
+      document.documentElement.dataset.theme = resolved;
+      const meta = document.querySelector('meta[name=theme-color]');
+      if (meta) meta.setAttribute('content', resolved === 'dark' ? '#13161c' : '#ffffff');
+    };
+    apply();
+    document.documentElement.dataset.density = preferences.density;
+    document.documentElement.dataset.fontSize = preferences.fontSize;
+    try {
+      localStorage.setItem('pi_webui_ui_theme', preferences.theme);
+      localStorage.setItem('pi_webui_ui_density', preferences.density);
+      localStorage.setItem('pi_webui_ui_font', preferences.fontSize);
+    } catch {}
     media.addEventListener('change', apply); return () => media.removeEventListener('change', apply);
   }, [preferences.theme, preferences.density, preferences.fontSize]);
   return [preferences, save] as const;

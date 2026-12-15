@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { applyRuntimeEvent, createWorkbenchClient, WorkbenchError } from '@pi-webui/sdk';
 import type { HostInfo, Workspace, Directory, SessionInfo, SessionPreview, RuntimeSnapshot, TranscriptMessage, Interaction, Device, AuthProvider, FilePage, FileContent, DiffEntry, ResolvedFileInfo, WorkspaceDiff, Scope, ConfigurationSaveInput, AuthMethodsInfo, AuthSecurityInfo, HostNetworkConfig, HostNetworkStatus } from '@pi-webui/sdk';
 import Icon from './Icon';
@@ -6,7 +6,7 @@ import Transcript, { Markdown } from './Transcript';
 import type { PreviewMode } from './FilePreview';
 import WorkbenchSidebar, {surfaceLabels} from './WorkbenchSidebar';
 import type { PaletteAction } from './CommandPalette';
-import ModelPicker from './ModelPicker';
+import ModelPicker, { ThinkingPicker } from './ModelPicker';
 import type { SettingsTab } from './SettingsPage';
 import {usePreferences, useWorkbenchDraft} from './useWorkbenchState';
 import {matchCommandSuggestions, organizeSession, sessionTitle, type Surface} from './workbench-state';
@@ -48,10 +48,61 @@ const setUrlState = (workspace?: string, session?: string) => {
   if (next !== location.pathname + location.search + location.hash) history.replaceState(history.state, '', next);
 };
 function Modal({ title, children, onClose, wide = false, className = '' }: { title: string; children: React.ReactNode; onClose: () => void; wide?: boolean; className?: string }) {
-  const element = useRef<HTMLElement>(null);
-  useEffect(() => { const previous = document.activeElement as HTMLElement; (element.current?.querySelector<HTMLElement>('[data-autofocus]') ?? element.current?.querySelector<HTMLElement>('input,textarea,select') ?? element.current?.querySelector<HTMLElement>('button,a[href]'))?.focus(); return () => previous?.focus(); }, []);
-  useEffect(() => { const handler = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); if (e.key === 'Tab') { const items = Array.from(element.current?.querySelectorAll<HTMLElement>('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),a[href]') ?? []).filter(item => item.offsetParent !== null); const first = items[0]; const last = items.at(-1); if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); } else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); } } }; document.addEventListener('keydown', handler); return () => document.removeEventListener('keydown', handler); }, [onClose]);
-  return <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}><section ref={element} role="dialog" aria-modal="true" aria-label={title} className={`modal ${wide ? 'wide' : ''} ${className}`}><header><div><span className="eyebrow">PI WORKBENCH</span><h2>{title}</h2></div><button className="icon-button" aria-label="关闭" onClick={onClose}><Icon name="close" /></button></header>{children}</section></div>;
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (!dialog.open) dialog.showModal();
+    const first = dialog.querySelector<HTMLElement>('[data-autofocus]') ?? dialog.querySelector<HTMLElement>('input:not([type=hidden]),textarea,select');
+    first?.focus();
+    let pressedOutside = false;
+    const isOutside = (e: PointerEvent) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    const onPointerDown = (e: PointerEvent) => { pressedOutside = isOutside(e); };
+    const onPointerUp = (e: PointerEvent) => { if (pressedOutside && isOutside(e)) onClose(); pressedOutside = false; };
+    const onCancel = (e: Event) => { e.preventDefault(); onClose(); };
+    dialog.addEventListener('cancel', onCancel);
+    const hasClosedBy = 'closedBy' in HTMLDialogElement.prototype;
+    if (!hasClosedBy) {
+      dialog.addEventListener('pointerdown', onPointerDown);
+      dialog.addEventListener('pointerup', onPointerUp);
+    }
+    const onNativeClose = () => onClose();
+    dialog.addEventListener('close', onNativeClose);
+    return () => {
+      dialog.removeEventListener('cancel', onCancel);
+      dialog.removeEventListener('close', onNativeClose);
+      if (!hasClosedBy) {
+        dialog.removeEventListener('pointerdown', onPointerDown);
+        dialog.removeEventListener('pointerup', onPointerUp);
+      }
+      if (dialog.open) dialog.close();
+    };
+  }, [onClose]);
+  return (
+    <dialog
+      ref={dialogRef}
+      {...({ closedby: 'any' } as Record<string, string>)}
+      aria-labelledby={titleId}
+      className={`modal native-modal ${wide ? 'wide' : ''} ${className}`}
+    >
+      <div className="native-modal-surface">
+        <header>
+          <div>
+            <span className="eyebrow">PI WORKBENCH</span>
+            <h2 id={titleId}>{title}</h2>
+          </div>
+          <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}>
+            <Icon name="close" />
+          </button>
+        </header>
+        {children}
+      </div>
+    </dialog>
+  );
 }
 function InteractionCard({ item, respond, sendKey }: { item: Interaction; respond: (value?: string | boolean) => void; sendKey?: (key: string) => void }) {
   const [value, setValue] = useState(item.prefill ?? '');
@@ -82,6 +133,7 @@ export default function App() {
   const [host, setHost] = useState<HostInfo>(); const [authChecked, setAuthChecked] = useState(false); const [credential, setCredential] = useState(''); const [deviceName, setDeviceName] = useState(/Mobile/i.test(navigator.userAgent) ? '我的手机' : '我的浏览器');
   const [authMethods, setAuthMethods] = useState<AuthMethodsInfo>({ connectionKeyEnabled: true, passwordEnabled: false, totpRequiredForPassword: false });
   const [loginMode, setLoginMode] = useState<'key' | 'password'>('key'); const [passwordInput, setPasswordInput] = useState(''); const [totpInput, setTotpInput] = useState('');
+  const [showSecret, setShowSecret] = useState(false); const [editDeviceName, setEditDeviceName] = useState(false);
   const [authSecurity, setAuthSecurity] = useState<AuthSecurityInfo>(); const [hostNetwork, setHostNetwork] = useState<HostNetworkStatus>();
   const [workspace, setWorkspace] = useState<Workspace>(); const [recent, setRecent] = useState<Workspace[]>([]); const [sessions, setSessions] = useState<SessionInfo[]>([]); const [search, setSearch] = useState(''); const [allHistory, setAllHistory] = useState(true);
   const [snapshot, setSnapshot] = useState<RuntimeSnapshot>(); const [preview, setPreview] = useState<SessionPreview>(); const [connected, setConnected] = useState(true); const [disconnectVisible, setDisconnectVisible] = useState(false); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [workspaceNotices, setWorkspaceNotices] = useState<Array<{ id: string; title: string; message: string; type?: string; at: number }>>([]); const [expandedNotice, setExpandedNotice] = useState<{ title: string; message: string }>();
@@ -235,6 +287,12 @@ export default function App() {
   useEffect(() => { if (notice) { const timer = setTimeout(() => {setNotice('');setUndo(undefined);}, 6000); return () => clearTimeout(timer); } }, [notice]);
   useEffect(() => { if (workspace?.cwd && (snapshot?.sessionId || preview?.session.id)) setUrlState(workspace.cwd, snapshot?.sessionId || preview?.session.id); }, [workspace?.cwd, snapshot?.sessionId, preview?.session.id]);
   useEffect(() => { const onKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && !modal && !renaming && !paletteOpen && !resourceClosePrompt) {
+      if (composerMenu) { setComposerMenu(false); return; }
+      if (skillPickerOpen) { setSkillPickerOpen(false); return; }
+      if (panel) { setPanel(null); return; }
+      if (sidebarOpen) { setSidebarOpen(false); return; }
+    }
     if (e.altKey && !e.metaKey && !e.ctrlKey && e.key.toLowerCase() === 't' && !modal && !renaming && !paletteOpen && !resourceClosePrompt && snapshot && !snapshot.streaming && can('operate')) {
       e.preventDefault(); void command('cycleThinking'); return;
     }
@@ -245,7 +303,7 @@ export default function App() {
     else if(key==='m'&&e.shiftKey&&snapshot&&!snapshot.streaming&&can('operate')){e.preventDefault();void command('cycleModel');}
     else if(key===','){e.preventDefault();navigate('settings');}
     else if(key==='b'){e.preventDefault();void savePreferences({sidebarCollapsed:!preferences.sidebarCollapsed});}
-  }; document.addEventListener('keydown',onKey);return()=>document.removeEventListener('keydown',onKey);}, [workspace?.id,snapshot?.id,snapshot?.streaming,preview?.session.id,surface,resourceDirty,preferences.sidebarCollapsed,modal,renaming,paletteOpen,resourceClosePrompt]);
+  }; document.addEventListener('keydown',onKey);return()=>document.removeEventListener('keydown',onKey);}, [workspace?.id,snapshot?.id,snapshot?.streaming,preview?.session.id,surface,resourceDirty,preferences.sidebarCollapsed,modal,renaming,paletteOpen,resourceClosePrompt,composerMenu,skillPickerOpen,panel,sidebarOpen]);
   useEffect(() => {
     runtimeRef.current = snapshot?.id; setConnected(true); setBashOutput('');
     if (!snapshot?.id) return;
@@ -433,7 +491,7 @@ export default function App() {
   useEffect(() => {
     if (surface === 'chat' && stick.current) scrollToBottom();
   }, [snapshot?.messages, preview?.messages, snapshot?.interactions.length, bashOutput]);
-  useEffect(() => { if (input.current) { input.current.style.height = 'auto'; input.current.style.height = Math.min(input.current.scrollHeight, 140) + 'px'; } }, [draft]);
+  useLayoutEffect(() => { if (input.current) { input.current.style.height = 'auto'; input.current.style.height = Math.min(input.current.scrollHeight, 168) + 'px'; } }, [draft]);
   useEffect(() => { if (!workspace) return; setWorkspaceDiff(undefined); void loadWorkspaceDiff(true); }, [workspace?.id]);
   useEffect(() => { if (panel === 'files' && workspace) { void loadFiles(files?.path ?? ''); void loadWorkspaceDiff(); if (file && !file.downloadUrl.startsWith('data:')) void syncWorkspaceArtifacts({ diff: false, files: false, openFile: true }); } }, [panel, workspace?.id]);
   useEffect(() => { if (panel === 'files' && workspace && !snapshot?.streaming) void loadWorkspaceDiff(true); }, [snapshot?.streaming]);
@@ -857,14 +915,91 @@ export default function App() {
   };
 
   const runningGlobal = Boolean(busy || filesLoading || fileLoading || diffLoading || sessionsLoading || configLoading || snapshot?.status === 'starting' || snapshot?.streaming || snapshot?.bashRunning);
-  if (!authChecked) return <div className="loading-screen"><div className="brand-mark">π</div><div className="spinner" /><p>连接你的工作台…</p></div>;
-  if (!host) return <main className="login-screen"><div className="login-art"><div className="brand-word">π <span>WORKBENCH</span></div><div className="login-copy"><span className="eyebrow">YOUR MACHINE. YOUR CONTEXT.</span><h1>项目、会话与工具，<br />都在熟悉的地方。</h1><p>独立的 Pi 图形工作台。沿用你的配置、历史与扩展，<br />从浏览器接着工作。</p></div><div className="login-footer">POWERED BY PI SDK <span>LOCAL FIRST</span></div></div><section className="login-panel"><div className="login-form"><span className="eyebrow">连接工作台</span><h2>连接 Pi</h2><p>{authMethods.passwordEnabled ? '使用主机密码，或连接密钥 / API Key / 配对码登录。' : '首次进入？可使用主机终端一键设密码，或直接输入私有连接密钥登录。'}</p><div className="projects-segmented login-mode-tabs"><button type="button" className={loginMode === 'password' ? 'active' : ''} onClick={() => { setLoginMode('password'); setError(''); }}>密码登录{!authMethods.passwordEnabled && <small>未设置</small>}</button><button type="button" className={loginMode === 'key' ? 'active' : ''} onClick={() => { setLoginMode('key'); setError(''); }}>密钥 / 配对码</button></div><form onSubmit={e => { e.preventDefault(); setBusy(true); setError(''); const authPromise = loginMode === 'password' ? client.connectWithPassword(passwordInput, totpInput.trim() || undefined, deviceName) : client.connect(credential.trim(), deviceName); void authPromise.then(() => { setCredential(''); setPasswordInput(''); setTotpInput(''); return loadHost(); }).catch(fail).finally(() => setBusy(false)); }}><label>设备名称<input value={deviceName} onChange={e => setDeviceName(e.target.value)} autoComplete="nickname" /></label>{loginMode === 'password' ? (authMethods.passwordEnabled ? <><label>登录密码<input type="password" value={passwordInput} onChange={e => setPasswordInput(e.target.value)} autoComplete="current-password" placeholder="输入设置好的登录密码" required autoFocus /></label>{(authMethods.totpRequiredForPassword || totpInput.length > 0) && <label>TOTP 动态验证码<input value={totpInput} onChange={e => setTotpInput(e.target.value)} inputMode="numeric" autoComplete="one-time-code" maxLength={8} placeholder="输入 6 位验证器动态码" required={authMethods.totpRequiredForPassword} /></label>}</> : <div className="login-setup-guide"><strong>主机尚未设置登录密码</strong><p>在运行主机服务的终端执行以下命令即可立即设置密码（设置后刷新即可直接密码登录）：</p><div className="login-cmd-row"><code>pi-webui password</code><button type="button" className="secondary small" onClick={() => copyCommandHint('pw', 'pi-webui password')}>{copiedHint === 'pw' ? '已复制 ✓' : '复制'}</button></div><p className="muted">也可切换到右侧「密钥 / 配对码」，从私有文件获取初始连接密钥登录并在网页内设置密码。</p></div>) : <label>连接密钥 / API Key / 配对码<input type="password" value={credential} onChange={e => setCredential(e.target.value)} autoComplete="one-time-code" placeholder="输入连接密钥、piw_ Key 或配对码" required autoFocus /></label>}{error && <div className="form-error">{error}</div>}{(loginMode === 'key' || authMethods.passwordEnabled) && <button className="primary" disabled={busy}>{busy ? '正在连接…' : '连接到主机'}<Icon name="arrowRight" /></button>}</form>{!authMethods.passwordEnabled && <div className="login-first-run-box"><span>查看本机连接密钥：</span><div className="login-cmd-row"><code>cat ~/.local/state/pi-webui/connection.json</code><button type="button" className="secondary small" onClick={() => copyCommandHint('key', 'cat ~/.local/state/pi-webui/connection.json')}>{copiedHint === 'key' ? '已复制 ✓' : '复制'}</button></div></div>}<p className="login-hint">主机启动 <code>pi-webui</code> 时会自动在浏览器带密钥免密打开本机会话；远程设备可通过密码或配对码安全接入。</p></div></section></main>;
+  if (!authChecked) return <div className="loading-screen"><div className="loading-mark">π</div><div className="spinner" /><p>正在连接 Pi 工作台…</p></div>;
+  if (!host) return (
+    <main className="login-screen">
+      <div className="login-art">
+        <div className="brand-word"><span className="brand-glyph">π</span><span>PI WORKBENCH</span></div>
+        <div className="login-copy">
+          <span className="eyebrow">LOCAL-FIRST · NATIVE COMPATIBLE</span>
+          <h1>思考与代码交汇之处，<br />随时接着工作。</h1>
+          <p>与 Pi CLI 共用原生设置、会话历史与扩展工具；<br />端侧运行、断线自动续传，手机与桌面一致顺滑。</p>
+          <ul className="login-pillars">
+            <li><Icon name="branch" size={15} /><span>原生会话树与三段式上下文折叠</span></li>
+            <li><Icon name="activity" size={15} /><span>增量 Delta 同步与弱网瞬时恢复</span></li>
+            <li><Icon name="key" size={15} /><span>主机密码、TOTP 动态口令与作用域密钥</span></li>
+          </ul>
+        </div>
+        <div className="login-footer"><span>PI SDK HOST</span><span>ZERO EXTERNAL LEAK</span></div>
+      </div>
+      <section className="login-panel">
+        <div className="login-form">
+          <div className="login-mobile-brand"><span className="brand-glyph">π</span><strong>Pi Workbench</strong></div>
+          <span className="eyebrow">工作台认证</span>
+          <h2>连接到主机</h2>
+          <p>{authMethods.passwordEnabled ? '输入主机密码，或使用连接密钥 / API Key / 配对码登录。' : '首次连接主机，请输入私有连接密钥、配对码，或在主机终端设密码。'}</p>
+          <div className="projects-segmented login-mode-tabs" role="tablist" aria-label="登录方式">
+            <button type="button" role="tab" aria-selected={loginMode === 'password'} className={loginMode === 'password' ? 'active' : ''} onClick={() => { setLoginMode('password'); setError(''); setShowSecret(false); }}>
+              密码登录{!authMethods.passwordEnabled && <small>未设置</small>}
+            </button>
+            <button type="button" role="tab" aria-selected={loginMode === 'key'} className={loginMode === 'key' ? 'active' : ''} onClick={() => { setLoginMode('key'); setError(''); setShowSecret(false); }}>
+              密钥 / 配对码
+            </button>
+          </div>
+          <form onSubmit={e => { e.preventDefault(); setBusy(true); setError(''); const authPromise = loginMode === 'password' ? client.connectWithPassword(passwordInput, totpInput.trim() || undefined, deviceName) : client.connect(credential.trim(), deviceName); void authPromise.then(() => { setCredential(''); setPasswordInput(''); setTotpInput(''); return loadHost(); }).catch(fail).finally(() => setBusy(false)); }}>
+            {loginMode === 'password' ? (authMethods.passwordEnabled ? <>
+              <label>
+                <span>登录密码</span>
+                <div className="secret-input-wrap">
+                  <input type={showSecret ? 'text' : 'password'} value={passwordInput} onChange={e => setPasswordInput(e.target.value)} autoComplete="current-password" placeholder="输入主机登录密码" required autoFocus />
+                  <button type="button" className="icon-button secret-toggle-btn" aria-label={showSecret ? '隐藏密码' : '显示密码'} onClick={() => setShowSecret(s => !s)}><Icon name={showSecret ? 'eyeOff' : 'eye'} size={15} /></button>
+                </div>
+              </label>
+              {(authMethods.totpRequiredForPassword || totpInput.length > 0) && <label><span>TOTP 动态验证码</span><input value={totpInput} onChange={e => setTotpInput(e.target.value)} inputMode="numeric" autoComplete="one-time-code" maxLength={8} placeholder="6 位动态口令" required={authMethods.totpRequiredForPassword} /></label>}
+            </> : <div className="login-setup-guide">
+              <strong>主机尚未配置登录密码</strong>
+              <p>在主机终端执行下方命令（支持交互输入），完成后刷新本页即可使用密码登录：</p>
+              <div className="login-cmd-row"><code>pi-webui password</code><button type="button" className="secondary small" onClick={() => copyCommandHint('pw', 'pi-webui password')}>{copiedHint === 'pw' ? '已复制 ✓' : '复制'}</button></div>
+              <button type="button" className="secondary small login-switch-key-btn" onClick={() => { setLoginMode('key'); setError(''); }}>改用连接密钥 / 配对码登录 →</button>
+            </div>) : (
+              <label>
+                <span>连接密钥 / API Key / 配对码</span>
+                <div className="secret-input-wrap">
+                  <input type={showSecret ? 'text' : 'password'} value={credential} onChange={e => setCredential(e.target.value)} autoComplete="one-time-code" placeholder="输入 connection key、piw_ Key 或一次性配对码" required autoFocus />
+                  <button type="button" className="icon-button secret-toggle-btn" aria-label={showSecret ? '隐藏密钥' : '显示密钥'} onClick={() => setShowSecret(s => !s)}><Icon name={showSecret ? 'eyeOff' : 'eye'} size={15} /></button>
+                </div>
+              </label>
+            )}
+            <div className="login-device-bar">
+              {editDeviceName ? (
+                <label className="login-device-edit"><span>设备标识</span><input value={deviceName} onChange={e => setDeviceName(e.target.value)} autoComplete="nickname" placeholder="例如：MacBook Chrome" /><button type="button" className="text-button" onClick={() => setEditDeviceName(false)}>完成</button></label>
+              ) : (
+                <button type="button" className="login-device-chip" onClick={() => setEditDeviceName(true)}><Icon name={/Mobile/i.test(navigator.userAgent) ? 'phone' : 'globe'} size={13} /><span>设备名：{deviceName}</span><small>修改</small></button>
+              )}
+            </div>
+            {error && <div className="form-error">{error}</div>}
+            {(loginMode === 'key' || authMethods.passwordEnabled) && <button className="primary login-submit-btn" disabled={busy}><span>{busy ? '正在建立安全连接…' : '连接到工作台'}</span><Icon name="arrowRight" size={16} /></button>}
+          </form>
+          {!authMethods.passwordEnabled && <details className="login-first-run-details">
+            <summary>首次使用：从本机查看连接密钥或直接设密码</summary>
+            <div className="login-first-run-box">
+              <span>查看本机连接密钥：</span>
+              <div className="login-cmd-row"><code>cat ~/.local/state/pi-webui/connection.json</code><button type="button" className="secondary small" onClick={() => copyCommandHint('key', 'cat ~/.local/state/pi-webui/connection.json')}>{copiedHint === 'key' ? '已复制 ✓' : '复制'}</button></div>
+              <span style={{ marginTop: 8, display: 'block' }}>设置主机登录密码：</span>
+              <div className="login-cmd-row"><code>pi-webui password</code><button type="button" className="secondary small" onClick={() => copyCommandHint('pw2', 'pi-webui password')}>{copiedHint === 'pw2' ? '已复制 ✓' : '复制'}</button></div>
+            </div>
+          </details>}
+          <p className="login-hint">本机运行 <code>pi-webui</code> 启动时会自动打开带密钥的会话；登录后也可在顶部提示或「设置 → 设备与安全」随时设置密码。</p>
+        </div>
+      </section>
+    </main>
+  );
 
   return <div className={"app-shell workbench-shell surface-"+surface+(preferences.sidebarCollapsed?" sidebar-collapsed":"")}>
-    {sidebarOpen && <button className="sidebar-scrim" aria-label="关闭导航" onClick={() => setSidebarOpen(false)} />}
+    {sidebarOpen && <button className="sidebar-scrim" aria-label="点击遮罩关闭导航" onClick={() => setSidebarOpen(false)} />}
     <WorkbenchSidebar host={host} workspace={workspace} recent={recent} sessions={visible} activeRef={snapshot?.sessionRef||preview?.session.ref} snapshot={snapshot} preferences={preferences} surface={surface} open={sidebarOpen} search={search} allHistory={allHistory} canOperate={can('operate')} refreshing={sessionsLoading} onSearch={setSearch} onAllHistory={()=>setAllHistory(!allHistory)} onNew={newChat} onWorkspace={path=>void chooseWorkspace(path)} onBrowse={()=>void browse(workspace?.cwd)} onSelect={session=>void inspectSession(session)} onRename={session=>{setRenaming(session);setRenameText(sessionTitle(session));}} onOrganize={(ref,action)=>void organize(ref,action)} onNavigate={view=>{navigate(view);if(view==='projects'||view==='settings'||view==='activity')loadAllSessions();}} onPalette={openPalette} onCollapse={()=>void savePreferences({sidebarCollapsed:!preferences.sidebarCollapsed})} onClose={()=>setSidebarOpen(false)} onRefresh={()=>void refreshSessions()} onLogout={()=>{void client.logout().then(()=>{setHost(undefined);setSnapshot(undefined);setCredential('');}).catch(fail);}} />
 
-    <main className="workspace-main"><header className="topbar shell-topbar"><button className="icon-button mobile-menu" aria-label="打开导航" onClick={()=>setSidebarOpen(true)}><Icon name="menu"/></button><div className="shell-breadcrumb">{surface==='chat'?<button className="shell-chat-title" disabled={!currentSession||!can('operate')} title={workspace?.cwd} onClick={()=>{if(currentSession){setRenaming(currentSession);setRenameText(sessionTitle(currentSession));}}}><span>{title}</span></button>:<strong>{surfaceLabels[surface]}</strong>}<button className="topbar-project-chip" onClick={()=>void browse(workspace?.cwd)} title={workspace?.cwd}><Icon name="folder" size={13}/><span>{workspace?.name}</span></button></div><div className="top-actions">{surface==='chat'&&<>{snapshot&&(snapshot.status==='starting'||snapshot.streaming||snapshot.bashRunning||snapshot.status==='error')&&<span className={'runtime-badge '+(snapshot.status==='starting'?'starting':(snapshot.streaming||snapshot.bashRunning)?'working':'')}><i/>{snapshot.bashRunning?'Bash 执行中':statusLabel[snapshot.status]}</span>}<div className="inspector-switch"><button className={'icon-button '+(panel==='tree'?'active':'')} title="会话分支" aria-label="会话分支" onClick={()=>setPanel(panel==='tree'?null:'tree')}><Icon name="branch" size={16}/></button><button className={'icon-button inspector-badge-btn '+(panel==='files'?'active':'')} title="项目文件与预览" aria-label="项目文件与预览" onClick={()=>setPanel(panel==='files'?null:'files')}><Icon name="sidebar" size={16}/>{workspaceDiff?.files.length?<em className="inspector-dot is-amber">{workspaceDiff.files.length>99?'99+':workspaceDiff.files.length}</em>:null}</button><button className={'icon-button inspector-badge-btn '+(panel==='tasks'?'active':'')} title="右侧工作区（计划、扩展与控制）" aria-label="右侧工作区" onClick={()=>setPanel(panel==='tasks'?null:'tasks')}><Icon name="activity" size={16}/>{workspaceAttentionCount>0&&<em className="inspector-dot is-blue">{workspaceAttentionCount}</em>}</button></div></>}<button className="icon-button topbar-search" aria-label="搜索与快速跳转" title="快速跳转 (⌘K)" onClick={openPalette}><Icon name="search" size={16}/></button></div>{runningGlobal&&<div className={`topbar-progress ${snapshot?.bashRunning?'is-bash':snapshot?.status==='starting'?'is-starting':''}`} role="progressbar" aria-label="加载或运行中"><i className="topbar-progress-bar"/></div>}</header>
+    <main className="workspace-main"><header className="topbar shell-topbar"><button className="icon-button mobile-menu" aria-label="打开导航" onClick={()=>setSidebarOpen(true)}><Icon name="menu"/></button><div className="shell-breadcrumb">{surface!=='chat'&&<button type="button" className="topbar-back-chat" onClick={()=>navigate('chat')} title="返回对话工作区"><Icon name="return" size={14}/><span>对话</span></button>}<button className="topbar-project-chip" onClick={()=>void browse(workspace?.cwd)} title={`切换项目目录 (${workspace?.cwd})`}><Icon name="folder" size={13}/><span>{workspace?.name}</span></button>{surface==='chat'?<button className="shell-chat-title" disabled={!currentSession||!can('operate')} title={currentSession?'点击重命名当前会话':'发送第一条消息后即可命名会话'} onClick={()=>{if(currentSession){setRenaming(currentSession);setRenameText(sessionTitle(currentSession));}}}><span>{title}</span>{currentSession&&can('operate')&&<Icon name="edit" size={12} />}</button>:<strong>{surfaceLabels[surface]}</strong>}</div><div className="top-actions">{surface==='chat'&&<>{snapshot&&(snapshot.status==='starting'||snapshot.streaming||snapshot.bashRunning||snapshot.status==='error')&&<span className={'runtime-badge '+(snapshot.status==='starting'?'starting':(snapshot.streaming||snapshot.bashRunning)?'working':'')}><i/>{snapshot.bashRunning?'Bash 执行中':statusLabel[snapshot.status]}</span>}<div className="inspector-switch"><button className={'icon-button '+(panel==='tree'?'active':'')} title="会话分支" aria-label="会话分支" aria-pressed={panel==='tree'} onClick={()=>setPanel(panel==='tree'?null:'tree')}><Icon name="branch" size={16}/></button><button className={'icon-button inspector-badge-btn '+(panel==='files'?'active':'')} title="项目文件与变更预览" aria-label="项目文件与预览" aria-pressed={panel==='files'} onClick={()=>setPanel(panel==='files'?null:'files')}><Icon name="sidebar" size={16}/>{workspaceDiff?.files.length?<em className="inspector-dot is-amber">{workspaceDiff.files.length>99?'99+':workspaceDiff.files.length}</em>:null}</button><button className={'icon-button inspector-badge-btn '+(panel==='tasks'?'active':'')} title="工作区计划与运行控制" aria-label="右侧工作区" aria-pressed={panel==='tasks'} onClick={()=>setPanel(panel==='tasks'?null:'tasks')}><Icon name="activity" size={16}/>{workspaceAttentionCount>0&&<em className="inspector-dot is-blue">{workspaceAttentionCount}</em>}</button></div></>}<button className="icon-button topbar-search" aria-label="搜索与快速跳转" title="快速跳转 (⌘K)" onClick={openPalette}><Icon name="search" size={16}/></button></div>{runningGlobal&&<div className={`topbar-progress ${snapshot?.bashRunning?'is-bash':snapshot?.status==='starting'?'is-starting':''}`} role="progressbar" aria-label="加载或运行中"><i className="topbar-progress-bar"/></div>}</header>
       {(error || disconnectVisible) && <div className="error-banner" role="alert"><Icon name="warning" size={16} /><span>{error || '连接暂时中断，正在自动同步。主机上的任务会继续执行。'}</span>{disconnectVisible && <button type="button" className="banner-action" onClick={() => setReconnectNonce(n => n + 1)}>立即重连</button>}<button aria-label="关闭错误提示" onClick={() => { setError(''); setDisconnectVisible(false); }}><Icon name="close" size={14} /></button></div>}
       {authSecurity && !authSecurity.passwordEnabled && can('admin') && !setupPwDismissed && <div className="setup-password-banner" role="region" aria-label="首次使用安全提示"><div className="setup-pw-summary"><Icon name="key" size={15} /><span>尚未设置登录密码。设置后可通过 <strong>帐号密码</strong> 直接登录，无需每次复制 Token。</span></div>{setupPwOpen ? <form className="setup-pw-form" onSubmit={e => { e.preventDefault(); if (setupPwInput.trim().length < 6) { setError('密码至少 6 位字符'); return; } void client.devices.setPassword(setupPwInput.trim()).then(s => { setAuthSecurity(s); setAuthMethods(m => ({ ...m, passwordEnabled: s.passwordEnabled })); setSetupPwOpen(false); setSetupPwInput(''); setNotice('登录密码已设置。下次可直接用密码登录。'); }).catch(fail); }}><input type="password" autoFocus minLength={6} placeholder="输入至少 6 位新密码" value={setupPwInput} onChange={e => setSetupPwInput(e.target.value)} /><button type="submit" className="primary small">保存密码</button><button type="button" className="secondary small" onClick={() => setSetupPwOpen(false)}>取消</button></form> : <div className="setup-pw-actions"><button type="button" className="primary small" onClick={() => setSetupPwOpen(true)}>立即设置密码</button><button type="button" className="text-button" onClick={() => { localStorage.setItem('pi_webui_skip_pw_setup', '1'); setSetupPwDismissed(true); }}>暂不提示</button></div>}</div>}
       {notice && <div className="toast" role="status"><Icon name="check" size={16} />{notice}{undo&&<button className="toast-undo" onClick={undo}>撤销</button>}<button onClick={() => setNotice('')} aria-label="关闭通知"><Icon name="close" size={14} /></button></div>}
@@ -877,7 +1012,21 @@ export default function App() {
       </Suspense>
       {surface==='chat'&&<div className={`conversation-column ${!messages.length && snapshot?.status !== 'starting' && !snapshot?.streaming ? 'is-empty' : ''}`}><div className="conversation-scroll" ref={scroll} onScroll={() => { const el = scroll.current; if (!el || programmaticScroll.current) return; const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140; stick.current = nearBottom; setScrolledUp(!nearBottom); }}>
         {messages.length > 0 && snapshot?.status === 'starting' && <div className="runtime-boot-banner" role="status"><span className="spinner tiny" /><span>正在唤醒 Pi 运行时并加载扩展与工具…</span></div>}
-        {messages.length ? <Transcript messages={messages} streaming={snapshot?.streaming} canAct={canAct} sessionKey={activeSessionKey} workspaceId={workspace?.id} scrollContainerRef={scroll} stickRef={stick} programmaticScrollRef={programmaticScroll} resolveFiles={resolveTranscriptFiles} onOpenFile={openResolvedFile} onPreviewDataImage={previewDataImage} onRegenerate={entryId => void command('regenerate', {entryId})} onEdit={(entryId, text) => void command('edit', {entryId, text})} onFork={entryId => void command('fork', {entryId, position: 'at'})} /> : snapshot?.status === 'starting' ? <div className="runtime-loading"><div className="spinner" /><h2>正在准备会话</h2><p>读取 Pi 配置、加载扩展和项目资源…</p></div> : <section className="welcome shell-welcome"><div className="welcome-symbol">π</div><span className="welcome-eyebrow">你的项目，随时继续</span><h1>从这里，开始下一步。</h1><p>默认已选中已有项目，也可切换项目或选择「新项目」浏览目录。</p><div className="welcome-project-bar"><label className="welcome-project-select-wrap" title={workspace?.cwd}><Icon name="folder" size={14} /><span>项目</span><select aria-label="选择项目" value={workspace?.cwd ?? ''} onChange={e => { if (e.target.value === '__new__') void browse(host.homeDir || '/'); else if (e.target.value) void chooseWorkspace(e.target.value); }}>{(recent.some(item => item.cwd === workspace?.cwd) ? recent : [...(workspace ? [workspace] : []), ...recent]).map(item => <option key={item.id} value={item.cwd}>{item.name}{item.cwd === host.homeDir ? '（主目录）' : ''}</option>)}<option value="__new__">+ 新项目（浏览目录）…</option></select></label><button type="button" className="welcome-project" title="选择新项目目录" onClick={() => void browse(host.homeDir || '/')}><Icon name="plus" size={13} /><span>新项目</span></button>{recent.filter(item => item.id !== workspace?.id && item.cwd !== host.homeDir).slice(0, 3).map(item => <button key={item.id} className="welcome-recent-chip" title={item.cwd} onClick={() => void chooseWorkspace(item.cwd)}><Icon name="folder" size={12} /><span>{item.name}</span></button>)}</div></section>}
+        {messages.length ? <Transcript messages={messages} streaming={snapshot?.streaming} canAct={canAct} sessionKey={activeSessionKey} workspaceId={workspace?.id} scrollContainerRef={scroll} stickRef={stick} programmaticScrollRef={programmaticScroll} resolveFiles={resolveTranscriptFiles} onOpenFile={openResolvedFile} onPreviewDataImage={previewDataImage} onRegenerate={entryId => void command('regenerate', {entryId})} onEdit={(entryId, text) => void command('edit', {entryId, text})} onFork={entryId => void command('fork', {entryId, position: 'at'})} /> : snapshot?.status === 'starting' ? <div className="runtime-loading"><div className="spinner" /><h2>正在准备会话</h2><p>读取 Pi 配置、加载扩展和项目资源…</p></div> : <section className="welcome shell-welcome">
+          <button type="button" className="welcome-workspace-pill" title={workspace?.cwd} onClick={() => void browse(workspace?.cwd || host.homeDir || '/')}>
+            <span className="welcome-symbol-dot">π</span>
+            <Icon name="folder" size={13} />
+            <strong>{workspace?.name}</strong>
+            <small>切换目录</small>
+            <Icon name="chevron" size={12} />
+          </button>
+          <h1>今天想一起完成什么？</h1>
+          <p>在当前项目直接提问，输入 <code>/</code> 调用命令或 Skill，输入 <code>!</code> 执行本地脚本。</p>
+          {recent.filter(item => item.id !== workspace?.id && item.cwd !== host.homeDir).length > 0 && <div className="welcome-recent-row">
+            <span>最近项目：</span>
+            {recent.filter(item => item.id !== workspace?.id && item.cwd !== host.homeDir).slice(0, 3).map(item => <button key={item.id} type="button" className="welcome-recent-chip" title={item.cwd} onClick={() => void chooseWorkspace(item.cwd)}><Icon name="folder" size={12} /><span>{item.name}</span></button>)}
+          </div>}
+        </section>}
         {snapshot?.streaming && <div className="working-line"><span className="working-dots"><i /><i /><i /></span><span>{snapshot.isRetrying ? '模型请求退避重试中…' : snapshot.isCompacting ? '正在压缩上下文…' : snapshot.statuses.working ? strip(snapshot.statuses.working) : 'Pi 正在工作'}</span>{snapshot.isRetrying && <button type="button" onClick={() => void command('abortRetry')}><Icon name="stop" size={12} />中止重试</button>}<button onClick={() => void command('abort')}><Icon name="stop" size={12} />停止</button></div>}
         {snapshot?.bashRunning && <div className="working-line bash-working-line"><span className="working-dots"><i /><i /><i /></span><span>{bashOutput ? bashOutput.split('\n').at(-1) || '正在执行本地命令…' : '正在执行本地命令…'}</span><button onClick={() => void command('abortBash')}><Icon name="stop" size={12} />中止 Bash</button></div>}
         {inlineInteractions.map(item => <InteractionCard key={item.id} item={item} respond={value => { void client.interactions.respond(snapshot!.id, item.id, value).catch(fail); }} />)}
@@ -887,10 +1036,10 @@ export default function App() {
         {workspaceAttentionCount > 0 && panel !== 'tasks' && <div className="workspace-hint-bar"><button type="button" className="workspace-hint-pill" onClick={() => setPanel('tasks')}><Icon name="tasks" size={13} /><span>右侧工作区有 {workspaceAttentionCount} 项计划 / 状态 / 扩展输出</span><small>点击展开 →</small></button></div>}
         <form className={`composer ${snapshot?.streaming ? 'is-working' : ''} ${bashMode ? 'is-bash' : ''}`} onSubmit={e => { e.preventDefault(); void send(); }}>{bashMode && <div className="composer-bash-bar"><Icon name="terminal" size={13} /><span>{bashMode === 'excluded' ? '!! Bash 模式 · 结果仅本地显示，不写入模型上下文' : '! Bash 模式 · 命令输出将写入模型上下文'}</span></div>}<textarea ref={input} value={draft} onChange={e => setDraft(e.target.value)} placeholder={snapshot?.status === 'starting' ? '正在加载运行时…' : '输入任务，/ 命令，! Bash'} disabled={!can('operate') || snapshot?.status === 'starting'} aria-label="输入消息" rows={1} onPaste={e=>{if(e.clipboardData.files.length&&Array.from(e.clipboardData.files).some(file=>file.type.startsWith('image/'))){e.preventDefault();void attach(e.clipboardData.files).catch(fail);}}} onKeyDown={e => { const assistOpen = (skillPickerOpen || /^\/[^\s]*$/.test(draft)) && suggestions.length > 0; if (assistOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); const visibleCount = Math.min(7, suggestions.length); setSuggestionIndex(i => e.key === 'ArrowDown' ? (i + 1) % visibleCount : (i - 1 + visibleCount) % visibleCount); return; } if((e.key==='Tab' || (e.key==='Enter' && assistOpen && !e.shiftKey && !e.ctrlKey && !e.metaKey)) && assistOpen){e.preventDefault();const picked=suggestions[Math.min(suggestionIndex, suggestions.length-1)];setDraft(skillPickerOpen?picked.text+draft:picked.text);setSkillPickerOpen(false);return;} if(e.key==='Escape'){setSkillPickerOpen(false);setComposerMenu(false);} if (e.key === 'Enter' && !e.nativeEvent.isComposing && ((preferences.enterBehavior==='send'&&!e.shiftKey&&!e.ctrlKey&&!e.metaKey)||(e.ctrlKey||e.metaKey))) { e.preventDefault(); void send(); } }} />
           {(skillPickerOpen||(/^\/[^\s]*$/.test(draft)&&suggestions.length>0))&&<div className="composer-assist"><header><span>{skillPickerOpen?'使用一个 Skill':'命令、模板与 Skills'}</span><small>↑↓ 选择 · Tab 补全</small><button type="button" aria-label="关闭命令建议" onClick={()=>{setSkillPickerOpen(false);if(draft==='/')setDraft('');}}><Icon name="close" size={13}/></button></header>{suggestions.slice(0,7).map((item,idx)=><button type="button" key={item.id} className={idx===suggestionIndex?'is-active':''} onClick={()=>{setDraft(skillPickerOpen?item.text+draft:item.text);setSkillPickerOpen(false);input.current?.focus();}}><span className="composer-command-icon"><Icon name={item.skill?'spark':'terminal'} size={15}/></span><span><strong>{item.label} <em className="command-source-tag">{item.sourceLabel}</em></strong><small>{item.description}</small></span><kbd>↵</kbd></button>)}</div>}
-          {attachments.length > 0 && <div className="attachments">{attachments.map((a, i) => <span key={i}><Icon name="file" size={13} />{a.name}<button type="button" aria-label="移除附件" onClick={() => setAttachments(prev => prev.filter((_, j) => i !== j))}><Icon name="close" size={12} /></button></span>)}</div>}
-          <div className="composer-toolbar"><input ref={fileInput} type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,.md,.txt,.ts,.tsx,.js,.json,.csv,.py,.css,.html,.log" hidden onChange={e => { void attach(e.target.files).catch(fail); e.target.value = ''; }} /><div className="composer-add-wrap"><button type="button" className="icon-button composer-add-button" aria-label="添加文件、图片或能力" aria-expanded={composerMenu} disabled={!can('operate')} onClick={()=>setComposerMenu(!composerMenu)}><Icon name="plus" size={17}/></button>{composerMenu&&<div className="composer-add-menu" role="menu"><button type="button" role="menuitem" onClick={()=>{fileInput.current?.click();setComposerMenu(false);}}><Icon name="attach" size={16}/>添加图片或文本文件</button><button type="button" role="menuitem" onClick={()=>{setPanel('files');setComposerMenu(false);}}><Icon name="folder" size={16}/>浏览项目文件</button><button type="button" role="menuitem" onClick={()=>{setSkillPickerOpen(true);setComposerMenu(false);input.current?.focus();}}><Icon name="spark" size={16}/>使用 Skill</button></div>}</div><ModelPicker models={modelCatalog} value={selectedModel} favorites={preferences.favoriteModels} disabled={!can('operate')||snapshot?.streaming||snapshot?.status==='starting'} onSelect={selectModel} onFavorite={id=>void savePreferences({favoriteModels:preferences.favoriteModels.includes(id)?preferences.favoriteModels.filter(value=>value!==id):[id,...preferences.favoriteModels]})} onSettings={()=>{setSettingsTab('models');void settings();}}/><select className="thinking-select" aria-label="思考等级" title="思考等级" disabled={snapshot?.streaming||snapshot?.status==='starting'||!can('operate')} value={selectedThinking} onChange={e=>snapshot?void command('thinking',{thinking:e.target.value}):setStartupThinking(e.target.value)}>{composerThinkingLevels.map(level=><option key={level} value={level}>{level}</option>)}</select>
-            <div className="composer-spacer" />{snapshot?.streaming && <select className="behavior-select" aria-label="追加方式" value={behavior} onChange={e => setBehavior(e.target.value as 'steer' | 'followUp')}><option value="steer">插入</option><option value="followUp">排队</option></select>}<button className={`send-button ${busy ? 'is-loading' : ''}`} title={snapshot?.streaming?'追加消息':'发送消息'} aria-label={snapshot?.streaming?'追加消息':'发送消息'} disabled={busy || !can('operate') || snapshot?.status === 'starting' || (!draft.trim() && !attachments.length)}>{busy ? <span className="spinner tiny" /> : <Icon name="arrow" size={16} />}</button></div>
-        </form>{!messages.length && snapshot?.status !== 'starting' && <div className="quick-actions"><button onClick={() => recentSession ? void inspectSession(recentSession) : newChat()}><Icon name="clock" size={14} />{recentSession ? '继续最近会话' : '新对话'}</button><button onClick={() => setPanel('files')}><Icon name="code" size={14} />项目文件</button><button onClick={() => {setSkillPickerOpen(true);input.current?.focus();}}><Icon name="terminal" size={14} />使用 Skills</button></div>}<div className="composer-footnote"><span className="footnote-hint">{snapshot ? '主机后台运行中' : preferences.enterBehavior === 'send' ? 'Enter 发送 · Shift+Enter 换行' : '⌘/Ctrl+Enter 发送'}</span>{snapshot && (context || tokenParts.length > 0) && <details className="composer-usage-collapse"><summary className="composer-usage" title={usageTitle || undefined}>{context ? <span className={`usage-context ${contextLevel}`}><span className="usage-track"><i style={{ width: `${Math.max(0, Math.min(100, context.percent ?? 0))}%` }} /></span><span>{context.percent === null ? '?' : `${context.percent.toFixed(0)}%`}</span></span> : null}{totalTokens > 0 && <span className="usage-compact-total">{formatTokens(totalTokens)}{cost > 0 ? ` · $${cost.toFixed(2)}` : ''}</span>}</summary><div className="composer-usage-popover"><div>{tokenParts.join(' · ')}</div>{contextLabel && <div>上下文 {contextLabel}</div>}</div></details>}</div>
+          {attachments.length > 0 && <div className="attachments">{attachments.map((a, i) => <span key={i} className={`attachment-chip ${a.mimeType.startsWith('image/') ? 'is-image' : ''}`}>{a.mimeType.startsWith('image/') ? <img src={`data:${a.mimeType};base64,${a.data}`} alt={a.name} /> : <Icon name="file" size={13} />}<span>{a.name}</span><button type="button" aria-label="移除附件" onClick={() => setAttachments(prev => prev.filter((_, j) => i !== j))}><Icon name="close" size={12} /></button></span>)}</div>}
+          <div className="composer-toolbar"><input ref={fileInput} type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,.md,.txt,.ts,.tsx,.js,.json,.csv,.py,.css,.html,.log" hidden onChange={e => { void attach(e.target.files).catch(fail); e.target.value = ''; }} /><div className="composer-add-wrap"><button type="button" className="icon-button composer-add-button" aria-label="添加文件、图片或能力" aria-expanded={composerMenu} disabled={!can('operate')} onClick={()=>setComposerMenu(!composerMenu)}><Icon name="plus" size={17}/></button>{composerMenu&&<div className="composer-add-menu" role="menu"><button type="button" role="menuitem" onClick={()=>{fileInput.current?.click();setComposerMenu(false);}}><Icon name="attach" size={16}/>添加图片或文本文件</button><button type="button" role="menuitem" onClick={()=>{setPanel('files');setComposerMenu(false);}}><Icon name="folder" size={16}/>浏览项目文件</button><button type="button" role="menuitem" onClick={()=>{setSkillPickerOpen(true);setComposerMenu(false);input.current?.focus();}}><Icon name="spark" size={16}/>使用 Skill</button></div>}</div><ModelPicker models={modelCatalog} value={selectedModel} favorites={preferences.favoriteModels} disabled={!can('operate')||snapshot?.streaming||snapshot?.status==='starting'} onSelect={selectModel} onFavorite={id=>void savePreferences({favoriteModels:preferences.favoriteModels.includes(id)?preferences.favoriteModels.filter(value=>value!==id):[id,...preferences.favoriteModels]})} onSettings={()=>{setSettingsTab('models');void settings();}}/><ThinkingPicker levels={composerThinkingLevels} value={selectedThinking} disabled={snapshot?.streaming||snapshot?.status==='starting'||!can('operate')} onSelect={level=>{if(snapshot)void command('thinking',{thinking:level});else setStartupThinking(level);}}/>
+            <div className="composer-spacer" />{snapshot?.streaming && <div className="behavior-segmented" role="group" aria-label="运行中发送方式"><button type="button" className={behavior==='steer'?'active':''} title="打断当前步骤优先插入" onClick={()=>setBehavior('steer')}>插入</button><button type="button" className={behavior==='followUp'?'active':''} title="等待本轮完成后继续" onClick={()=>setBehavior('followUp')}>排队</button></div>}<button className={`send-button ${busy ? 'is-loading' : ''}`} title={snapshot?.streaming?'追加消息':'发送消息'} aria-label={snapshot?.streaming?'追加消息':'发送消息'} disabled={busy || !can('operate') || snapshot?.status === 'starting' || (!draft.trim() && !attachments.length)}>{busy ? <span className="spinner tiny" /> : <Icon name="arrow" size={16} />}</button></div>
+        </form>{!messages.length && snapshot?.status !== 'starting' && <div className="quick-actions">{recentSession && <button type="button" onClick={() => void inspectSession(recentSession)}><Icon name="clock" size={14} /><span>继续：{sessionTitle(recentSession).slice(0, 18)}</span></button>}<button type="button" onClick={() => setPanel('files')}><Icon name="code" size={14} /><span>项目文件{workspaceDiff?.files.length ? ` (${workspaceDiff.files.length} 变更)` : ''}</span></button><button type="button" onClick={() => {setSkillPickerOpen(true);input.current?.focus();}}><Icon name="spark" size={14} /><span>调用 Skill</span></button></div>}<div className="composer-footnote"><span className="footnote-hint">{snapshot ? '主机后台运行中 · 可随时切换标签或断网' : preferences.enterBehavior === 'send' ? 'Enter 发送 · Shift+Enter 换行 · / 命令' : '⌘/Ctrl+Enter 发送 · / 命令'}</span>{snapshot && (context || tokenParts.length > 0) && <details className="composer-usage-collapse"><summary className="composer-usage" title={usageTitle || undefined}>{context ? <span className={`usage-context ${contextLevel}`}><span className="usage-track"><i style={{ width: `${Math.max(0, Math.min(100, context.percent ?? 0))}%` }} /></span><span>{context.percent === null ? '?' : `${context.percent.toFixed(0)}%`}</span></span> : null}{totalTokens > 0 && <span className="usage-compact-total">{formatTokens(totalTokens)}{cost > 0 ? ` · $${cost.toFixed(2)}` : ''}</span>}</summary><div className="composer-usage-popover"><div>{tokenParts.join(' · ')}</div>{contextLabel && <div>上下文 {contextLabel}</div>}</div></details>}</div>
       </div></div>}
     </main>
 
@@ -899,7 +1048,7 @@ export default function App() {
         <div className="inspector-tabs">{(['files','tasks','tree'] as const).map(tab=><button key={tab} type="button" className={panel===tab?'active':''} onClick={()=>setPanel(tab)}>{tab==='files'?<>文件{workspaceDiff?.files.length?<small>{workspaceDiff.files.length}</small>:null}</>:tab==='tasks'?<>工作区{workspaceAttentionCount>0?<small>{workspaceAttentionCount}</small>:null}</>:'分支'}</button>)}</div>
         <div className="detail-panel-head-actions">{panel === 'files' && file && !fileModalOpen && <><button type="button" className="icon-button" title="返回文件列表" aria-label="返回文件列表" onClick={() => { setFile(undefined); setFileDiff(undefined); }}><Icon name="return" size={15} /></button><button type="button" className="icon-button" title="弹窗放大查看" aria-label="弹窗放大查看" onClick={() => setFileModalOpen(true)}><Icon name="spark" size={15} /></button></>}<button type="button" className="icon-button" aria-label="关闭右侧工作区" onClick={() => setPanel(null)}><Icon name="close" size={16} /></button></div>
       </header>
-      {panel === 'files' && (file && !fileModalOpen ? <div className="docked-file-preview">{fileLoading && <div className="panel-loading-strip"><span className="spinner tiny" /><span>正在读取文件…</span></div>}<Suspense fallback={<div className="panel-loading-strip"><span className="spinner tiny" /><span>加载文件预览…</span></div>}><FilePreview file={file} fileDiff={fileDiff} diffLoading={fileDiffLoading} gitAvailable={workspaceDiff?.gitAvailable} initialMode={filePreviewMode} canOperate={can('operate')} onRefreshDiff={path => void refreshFileDiff(path)} onReference={path => { navigate('chat', () => { setDraft(previous => previous + (previous ? '\n\n' : '') + '参考项目文件：' + path + '\n'); setTimeout(() => input.current?.focus(), 0); }); }} /></Suspense></div> : <>
+      {panel === 'files' && (file && !fileModalOpen ? <div className="docked-file-preview"><div className="docked-preview-bar"><button type="button" className="text-button" onClick={() => { setFile(undefined); setFileDiff(undefined); }}><Icon name="return" size={13} /><span>返回目录</span></button><code title={file.path}>{folderName(file.path)}</code><button type="button" className="text-button" onClick={() => setFileModalOpen(true)}><Icon name="spark" size={13} /><span>放大</span></button></div>{fileLoading && <div className="panel-loading-strip"><span className="spinner tiny" /><span>正在读取文件…</span></div>}<Suspense fallback={<div className="panel-loading-strip"><span className="spinner tiny" /><span>加载文件预览…</span></div>}><FilePreview file={file} fileDiff={fileDiff} diffLoading={fileDiffLoading} gitAvailable={workspaceDiff?.gitAvailable} initialMode={filePreviewMode} canOperate={can('operate')} onRefreshDiff={path => void refreshFileDiff(path)} onReference={path => { navigate('chat', () => { setDraft(previous => previous + (previous ? '\n\n' : '') + '参考项目文件：' + path + '\n'); setTimeout(() => input.current?.focus(), 0); }); }} /></Suspense></div> : <>
         <div className="files-panel-tabs">
           <div className="projects-segmented" role="tablist">
             <button type="button" className={filesTab === 'browse' ? 'active' : ''} onClick={() => setFilesTab('browse')}>目录</button>
@@ -967,7 +1116,7 @@ export default function App() {
         {directory && pathCrumbs(directory.path, directory.roots).map((crumb, idx, arr) => (
           <span key={crumb.path} className="folder-crumb-item">
             {idx > 0 && <span className="folder-crumb-sep">/</span>}
-            {crumb.clickable ? <button type="button" className={idx === arr.length - 1 ? 'current' : ''} onClick={() => void browse(crumb.path)}>{crumb.path === '/' ? '根目录 /' : crumb.label}</button> : <span className="disabled">{crumb.label}</span>}
+            {crumb.clickable ? <button type="button" className={idx === arr.length - 1 ? 'current' : ''} onClick={() => void browse(crumb.path)}>{crumb.path === '/' ? '根目录' : crumb.label}</button> : <span className="disabled">{crumb.path === '/' ? '根目录' : crumb.label}</span>}
           </span>
         ))}
         {host.homeDir && directory?.path !== host.homeDir && <button type="button" className="folder-quick-home" onClick={() => void browse(host.homeDir)}>主目录 (~)</button>}
